@@ -499,9 +499,24 @@ class GatedResidual(Module):
         stc = self.config.stc
         self.norm_w_raw = stc.get_tensor(f"{self.key}.hc_norm.weight", device, no_defer = True)
         # Sources only: _prepare copies them into the kernel layouts, so keep them out of the
-        # loader's slab blocks or the dead copies stay resident
-        down = stc.get_tensor(f"{self.key}.input_mix_weight_down.weight", device, no_defer = True, arena = False)
-        up = stc.get_tensor(f"{self.key}.input_mix_weight_up.weight", device, no_defer = True, arena = False)
+        # loader's slab blocks or the dead copies stay resident. Some EXL3 checkpoints (e.g.
+        # Mia-AiLab's Qwen4-35B-A3B-EXL3-16GB) quantize input_mix_weight_{down,up} as EXL3
+        # matrices instead of storing unquantized .weight tensors; reconstruct them on load.
+        def _load_mix(sub: str):
+            subkey = f"{self.key}.{sub}"
+            if stc.has_tensor(f"{subkey}.weight"):
+                return stc.get_tensor(f"{subkey}.weight", device, no_defer = True, arena = False)
+            from .linear import Linear
+            in_f = stc.get_tensor_shape(f"{subkey}.suh")[0]
+            out_f = stc.get_tensor_shape(f"{subkey}.svh")[0]
+            lin = Linear(self.config, subkey, in_f, out_f, qmap = None)
+            lin.load(device)
+            w = lin.inner.get_weight_tensor().T.contiguous()
+            lin.unload()
+            return w
+
+        down = _load_mix("input_mix_weight_down")
+        up = _load_mix("input_mix_weight_up")
         inject = stc.get_tensor(f"{self.key}.block_inject_weight.weight", device,
                                 no_defer = True, arena = False) if self.use_combine else None
         self._prepare(down, up, inject, keep_source_weights)
