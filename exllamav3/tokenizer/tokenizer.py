@@ -989,13 +989,23 @@ class Tokenizer:
 
     def _load_hf_tokenizer(self):
         if self.hf_tokenizer is None:
+            import os
             from transformers import AutoTokenizer, PreTrainedTokenizerFast
             try:
-                self.hf_tokenizer = AutoTokenizer.from_pretrained(self.config.directory)
+                self.hf_tokenizer = AutoTokenizer.from_pretrained(
+                    self.config.directory,
+                    trust_remote_code = False,
+                )
             except (ValueError, KeyError):
                 # Newer model families (e.g. Qwen4Tokenizer) may ship tokenizer.json +
                 # chat_template.jinja before the installed transformers registers their class name.
-                self.hf_tokenizer = PreTrainedTokenizerFast.from_pretrained(self.config.directory)
+                tok_file = os.path.join(self.config.directory, "tokenizer.json")
+                tok = PreTrainedTokenizerFast(tokenizer_file = tok_file)
+                ct_file = os.path.join(self.config.directory, "chat_template.jinja")
+                if os.path.isfile(ct_file):
+                    with open(ct_file, encoding = "utf-8") as f:
+                        tok.chat_template = f.read()
+                self.hf_tokenizer = tok
         return self.hf_tokenizer
 
     def hf_render_chat_template(
