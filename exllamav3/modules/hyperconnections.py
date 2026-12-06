@@ -507,8 +507,8 @@ class GatedResidual(Module):
             if stc.has_tensor(f"{subkey}.weight"):
                 return stc.get_tensor(f"{subkey}.weight", device, no_defer = True, arena = False)
             from .linear import Linear
-            in_f = stc.get_tensor_shape(f"{subkey}.suh")[0]
-            out_f = stc.get_tensor_shape(f"{subkey}.svh")[0]
+            in_f = stc.get_tensor(f"{subkey}.suh", "cpu", no_defer = True, arena = False).shape[0]
+            out_f = stc.get_tensor(f"{subkey}.svh", "cpu", no_defer = True, arena = False).shape[0]
             lin = Linear(self.config, subkey, in_f, out_f, qmap = None)
             lin.load(device)
             w = lin.inner.get_weight_tensor().T.contiguous()
