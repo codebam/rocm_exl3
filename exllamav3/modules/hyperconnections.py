@@ -506,13 +506,30 @@ class GatedResidual(Module):
             subkey = f"{self.key}.{sub}"
             if stc.has_tensor(f"{subkey}.weight"):
                 return stc.get_tensor(f"{subkey}.weight", device, no_defer = True, arena = False)
-            from .linear import Linear
-            in_f = stc.get_tensor(f"{subkey}.suh", "cpu", no_defer = True, arena = False).shape[0]
-            out_f = stc.get_tensor(f"{subkey}.svh", "cpu", no_defer = True, arena = False).shape[0]
-            lin = Linear(self.config, subkey, in_f, out_f, qmap = None)
-            lin.load(device)
-            w = lin.inner.get_weight_tensor().T.contiguous()
-            lin.unload()
+            from .quant import LinearEXL3
+            from .quant.exl3_lib.quantize import codebook_mcg_mult, codebook_mul1_mult
+            def _opt(suffix):
+                k = f"{subkey}.{suffix}"
+                return stc.get_tensor(k, device, optional = True, no_defer = True, arena = False) if stc.has_tensor(k) else None
+            # Must use no_defer = True: Model._load_autosplit runs inside a deferred-load
+            # batch, so Linear.load() would leave trellis/suh/svh unpopulated before
+            # get_weight_tensor() reconstructs the matrix.
+            su = _opt("su")
+            suh = _opt("suh")
+            sv = _opt("sv")
+            svh = _opt("svh")
+            trellis = stc.get_tensor(f"{subkey}.trellis", device, no_defer = True, arena = False)
+            mcg = stc.get_codebook_marker(f"{subkey}.mcg", codebook_mcg_mult)
+            mul1 = stc.get_codebook_marker(f"{subkey}.mul1", codebook_mul1_mult)
+            in_f = (suh if suh is not None else su).shape[0]
+            out_f = (svh if svh is not None else sv).shape[0]
+            q = LinearEXL3(
+                self.config, in_f, out_f,
+                None, su, sv, suh, svh, trellis, mcg, mul1, None, torch.half,
+                key = subkey,
+            )
+            w = q.get_weight_tensor().T.contiguous()
+            q.unload()
             return w
 
         down = _load_mix("input_mix_weight_down")
