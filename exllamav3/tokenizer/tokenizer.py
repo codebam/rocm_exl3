@@ -944,13 +944,11 @@ class Tokenizer:
                 embeddings = embeddings,
             )
 
-        from transformers import AutoTokenizer
         from transformers.tokenization_utils_base import BatchEncoding
-        if self.hf_tokenizer is None:
-            self.hf_tokenizer = AutoTokenizer.from_pretrained(self.config.directory)
+        hf_tok = self._load_hf_tokenizer()
 
         try:
-            rendered = self.hf_tokenizer.apply_chat_template(
+            rendered = hf_tok.apply_chat_template(
                 messages,
                 add_generation_prompt = add_generation_prompt,
                 tokenize = True,
@@ -960,7 +958,7 @@ class Tokenizer:
         except TypeError:
             # Compatibility for older `transformers` versions without
             # `return_dict` support on apply_chat_template.
-            rendered = self.hf_tokenizer.apply_chat_template(
+            rendered = hf_tok.apply_chat_template(
                 messages,
                 add_generation_prompt = add_generation_prompt,
                 tokenize = True,
@@ -989,6 +987,17 @@ class Tokenizer:
         ids = torch.tensor(ids, dtype = torch.long).unsqueeze(0)
         return ids
 
+    def _load_hf_tokenizer(self):
+        if self.hf_tokenizer is None:
+            from transformers import AutoTokenizer, PreTrainedTokenizerFast
+            try:
+                self.hf_tokenizer = AutoTokenizer.from_pretrained(self.config.directory)
+            except (ValueError, KeyError):
+                # Newer model families (e.g. Qwen4Tokenizer) may ship tokenizer.json +
+                # chat_template.jinja before the installed transformers registers their class name.
+                self.hf_tokenizer = PreTrainedTokenizerFast.from_pretrained(self.config.directory)
+        return self.hf_tokenizer
+
     def hf_render_chat_template(
         self,
         messages: list,
@@ -1001,11 +1010,9 @@ class Tokenizer:
         Useful for debugging or external parser layers that operate on text.
         """
 
-        from transformers import AutoTokenizer
-        if self.hf_tokenizer is None:
-            self.hf_tokenizer = AutoTokenizer.from_pretrained(self.config.directory)
+        hf_tok = self._load_hf_tokenizer()
 
-        rendered = self.hf_tokenizer.apply_chat_template(
+        rendered = hf_tok.apply_chat_template(
             messages,
             add_generation_prompt = add_generation_prompt,
             tokenize = False,
