@@ -33,7 +33,7 @@ class Graph;
 // all zero again. A shape needing more than this many falls back to the
 // separate rotation / reduction kernels.
 #define EXL3_MGEMV_SEG_COUNTERS (128 * 256)
-#define EXL3_MGEMV_RED_COUNTERS 1024
+#define EXL3_MGEMV_RED_COUNTERS (32 * 256)
 struct Exl3MgemvParams
 {
     void* C;
@@ -92,6 +92,7 @@ bool exl3_gemv_fuse_out_enabled();
 // matrix-batch factor (1 for the single-matrix sites); EXL3_GEMV_SPLITK_WARPS
 // forces one count everywhere.
 int exl3_gemv_splitk_warps(int k_tiles, int n_tiles, int bszm);
+int exl3_gemv_splitk_warps_override();
 
 // Shape-aware GEMV profitability rule, shared by the graph and non-graph
 // routing sites. With the in-block split-K form the GEMV beats the cooperative

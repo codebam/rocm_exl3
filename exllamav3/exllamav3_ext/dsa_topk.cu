@@ -26,17 +26,24 @@ __device__ __forceinline__ uint16_t topk_key_u(const uint16_t u)
     return (u & 0x8000) ? (uint16_t) ~u : (uint16_t) (u | 0x8000);
 }
 
-// Descending radix bucket search, warp 0 only: find the highest bucket b such that the
-// count of entries in buckets ABOVE b is < target <= count including b. Writes res[0] = b
-// (-1 if the total is below target) and res[1] = count strictly above b. Lane l owns the
-// descending 8-bucket group [255 - 8l .. 248 - 8l]; one shfl scan replaces the serial
-// 256-bucket walk (a ~3us latency chain at the head of both histogram passes)
-__device__ __forceinline__ void topk_find_bucket(const int* hist, int target, int lane, int* res)
+// Descending radix bucket search over a 4-way banked histogram hist4[256 * 4], warp 0 only:
+// find the highest bucket b such that the count of entries in buckets ABOVE b is
+// < target <= count including b. Writes res[0] = b (-1 if total < target), res[1] = count
+// strictly above b, and res[2] = count inside bucket b. Lane l owns the descending 8-bucket
+// group [255 - 8l .. 248 - 8l]; vectorized int4 loads sum the 4 banks per bucket with zero
+// extra barriers.
+__device__ __forceinline__ void topk_find_bucket_banked(const int* hist4, int target, int lane, int* res)
 {
     int g0 = 255 - 8 * lane;
+    int h[8];
     int gs = 0;
     #pragma unroll
-    for (int j = 0; j < 8; ++j) gs += hist[g0 - j];
+    for (int j = 0; j < 8; ++j)
+    {
+        int4 v = ((const int4*) hist4)[g0 - j];
+        h[j] = v.x + v.y + v.z + v.w;
+        gs += h[j];
+    }
     int incl = gs;
     #pragma unroll
     for (int o = 1; o < 32; o <<= 1)
@@ -49,24 +56,45 @@ __device__ __forceinline__ void topk_find_bucket(const int* hist, int target, in
     unsigned bal = __ballot_sync(0xffffffffu, cross);
     if (!bal)
     {
-        if (lane == 31) { res[0] = -1; res[1] = incl; }
+        if (lane == 31) { res[0] = -1; res[1] = incl; res[2] = 0; }
         return;
     }
     if (lane == __ffs(bal) - 1)
     {
         int acc = excl;
         int b = g0;
+        int hb = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j)
         {
             b = g0 - j;
-            if (acc + hist[b] >= target) break;
-            acc += hist[b];
+            hb = h[j];
+            if (acc + hb >= target) break;
+            acc += hb;
         }
         res[0] = b;
         res[1] = acc;
+        res[2] = hb;
     }
 }
+
+// Binary search over exclusive span prefix sums off_sh[0..G]: returns the unique span g
+// with off_sh[g] <= p < off_sh[g + 1] (automatically skipping empty spans).
+__device__ __forceinline__ int topk_find_span(const int* off_sh, int G, int p)
+{
+    int lo = 0, hi = G - 1;
+    while (lo < hi)
+    {
+        int mid = (lo + hi) >> 1;
+        if (off_sh[mid + 1] <= p) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+// Capacity (in uint32_t keys = 16 KB LDS, also reused as 2 * cap uint16_t low-16-bit keys)
+// for resolving trailing fp32 radix passes in LDS instead of re-reading global scores.
+#define TOPK_LDS_KEYS_CAP 4096
 
 // Score types: fp16 (16-bit ordered key, two radix passes) and fp32 (32-bit key, four). The
 // selection logic is shared; only the key width, the pass count and the vector load differ
@@ -117,20 +145,23 @@ template <> struct TopkScore<float>
 };
 
 // Radix select over one score row of T entries, called by every thread of the block: one
-// 256-bucket histogram pass per key byte, most significant first, each restricted to the
-// entries matching the bytes found so far. Leaves thresh = key of the k-th largest finite
-// score and n_eq_take = how many entries tied at it are still needed after everything above
-// (fewer than k finite entries: thresh just above -inf and no tie cap, so all are taken).
-// Vectorized: 16-byte loads, 8 keys per slot (rows are 16-byte aligned: the host checks
-// s_stride % 8 == 0), scalar tail
+// 256-bucket (4-way banked) histogram pass per key byte, most significant first, each
+// restricted to the entries matching the bytes found so far. For fp32 (4 passes), when
+// the entries matching the top byte (<= TOPK_LDS_KEYS_CAP) or top two bytes
+// (<= 2 * TOPK_LDS_KEYS_CAP) fit in LDS, they are captured during the preceding pass and
+// the trailing passes run purely in LDS (cutting global score sweeps from 4 to 2 or 3).
+// Leaves thresh = key of the k-th largest finite score and n_eq_take = how many entries tied
+// at it are still needed after everything above.
 template <bool VEC, typename S>
 __device__ __forceinline__ void topk_radix_select
 (
     const S* row_s,
     const int T,
     const int k,
-    int* hist,
+    int* hist4,
     int* sh_res,
+    uint32_t* lds_keys,
+    int* sh_n_cand,
     typename TopkScore<S>::key_t& thresh,
     int& n_eq_take
 )
@@ -141,6 +172,7 @@ __device__ __forceinline__ void topk_radix_select
     const int t = threadIdx.x;
     const int lane = t % 32;
     const int warp = t / 32;
+    const int bank = t & 3;
     const int T8 = VEC ? T >> 3 : 0;
 
     key_t prefix = 0;
@@ -148,11 +180,10 @@ __device__ __forceinline__ void topk_radix_select
     thresh = KEY_NEG_INF;
     n_eq_take = 0;
 
-    #pragma unroll 1
-    for (int p = 0; p < TS::PASSES; ++p)
+    if constexpr (TS::PASSES == 4)
     {
-        const int shift = 8 * (TS::PASSES - 1 - p);
-        if (t < 256) hist[t] = 0;
+        // Pass 0 (bits 31..24)
+        hist4[t] = 0;
         __syncthreads();
         for (int i = t; i < T8; i += TOPK_THREADS)
         {
@@ -160,29 +191,274 @@ __device__ __forceinline__ void topk_radix_select
             TS::load8(row_s, i, ks);
             #pragma unroll
             for (int j = 0; j < 8; ++j)
-            {
-                const key_t hi = p == 0 ? (key_t) 0 : (key_t) (ks[j] >> (shift + 8));
-                if (ks[j] > KEY_NEG_INF && hi == prefix) atomicAdd(&hist[(ks[j] >> shift) & 0xff], 1);
-            }
+                if (ks[j] > KEY_NEG_INF) atomicAdd(&hist4[((ks[j] >> 24) & 0xff) * 4 + bank], 1);
         }
         for (int i = T8 * 8 + t; i < T; i += TOPK_THREADS)
         {
             const key_t key = TS::key(row_s[i]);
-            const key_t hi = p == 0 ? (key_t) 0 : (key_t) (key >> (shift + 8));
-            if (key > KEY_NEG_INF && hi == prefix) atomicAdd(&hist[(key >> shift) & 0xff], 1);
+            if (key > KEY_NEG_INF) atomicAdd(&hist4[((key >> 24) & 0xff) * 4 + bank], 1);
         }
         __syncthreads();
         if (warp == 0)
-            topk_find_bucket(hist, need, lane, sh_res);
+            topk_find_bucket_banked(hist4, need, lane, sh_res);
         __syncthreads();
-        const int b = sh_res[0];
-        if (p == 0 && b < 0)
+        const int b3 = sh_res[0];
+        if (b3 < 0)
             return;                             // fewer than k finite entries: take them all
-        need -= sh_res[1];                      // entries strictly above this byte's bucket
-        prefix = (key_t) ((prefix << 8) | (key_t) max(b, 0));   // in-band search cannot miss; clamp defensively
+        need -= sh_res[1];
+        const int cnt8 = sh_res[2];
+        prefix = (key_t) b3;
+
+        if (cnt8 <= TOPK_LDS_KEYS_CAP)
+        {
+            // Fast path A (2 global sweeps): Pass 1 histograms byte 2 while collecting all
+            // matching keys into LDS; Passes 2 and 3 resolve the bottom 16 bits in LDS.
+            hist4[t] = 0;
+            if (t == 0) *sh_n_cand = 0;
+            __syncthreads();
+            for (int i = t; i < T8; i += TOPK_THREADS)
+            {
+                key_t ks[8];
+                TS::load8(row_s, i, ks);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j)
+                {
+                    if (ks[j] > KEY_NEG_INF && (ks[j] >> 24) == prefix)
+                    {
+                        atomicAdd(&hist4[((ks[j] >> 16) & 0xff) * 4 + bank], 1);
+                        int pos = atomicAdd(sh_n_cand, 1);
+                        if (pos < TOPK_LDS_KEYS_CAP) lds_keys[pos] = ks[j];
+                    }
+                }
+            }
+            for (int i = T8 * 8 + t; i < T; i += TOPK_THREADS)
+            {
+                const key_t key = TS::key(row_s[i]);
+                if (key > KEY_NEG_INF && (key >> 24) == prefix)
+                {
+                    atomicAdd(&hist4[((key >> 16) & 0xff) * 4 + bank], 1);
+                    int pos = atomicAdd(sh_n_cand, 1);
+                    if (pos < TOPK_LDS_KEYS_CAP) lds_keys[pos] = key;
+                }
+            }
+            __syncthreads();
+            if (warp == 0)
+                topk_find_bucket_banked(hist4, need, lane, sh_res);
+            __syncthreads();
+            need -= sh_res[1];
+            prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+            const int n_cand = min(*sh_n_cand, TOPK_LDS_KEYS_CAP);
+
+            // Pass 2 (bits 15..8) in LDS
+            hist4[t] = 0;
+            __syncthreads();
+            for (int i = t; i < n_cand; i += TOPK_THREADS)
+            {
+                const uint32_t key = lds_keys[i];
+                if ((key >> 16) == prefix)
+                    atomicAdd(&hist4[((key >> 8) & 0xff) * 4 + bank], 1);
+            }
+            __syncthreads();
+            if (warp == 0)
+                topk_find_bucket_banked(hist4, need, lane, sh_res);
+            __syncthreads();
+            need -= sh_res[1];
+            prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+
+            // Pass 3 (bits 7..0) in LDS
+            hist4[t] = 0;
+            __syncthreads();
+            for (int i = t; i < n_cand; i += TOPK_THREADS)
+            {
+                const uint32_t key = lds_keys[i];
+                if ((key >> 8) == prefix)
+                    atomicAdd(&hist4[(key & 0xff) * 4 + bank], 1);
+            }
+            __syncthreads();
+            if (warp == 0)
+                topk_find_bucket_banked(hist4, need, lane, sh_res);
+            __syncthreads();
+            need -= sh_res[1];
+            prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+            thresh = prefix;
+            n_eq_take = need;
+            return;
+        }
+
+        // Global Pass 1 (bits 23..16)
+        hist4[t] = 0;
+        __syncthreads();
+        for (int i = t; i < T8; i += TOPK_THREADS)
+        {
+            key_t ks[8];
+            TS::load8(row_s, i, ks);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (ks[j] > KEY_NEG_INF && (ks[j] >> 24) == prefix)
+                    atomicAdd(&hist4[((ks[j] >> 16) & 0xff) * 4 + bank], 1);
+        }
+        for (int i = T8 * 8 + t; i < T; i += TOPK_THREADS)
+        {
+            const key_t key = TS::key(row_s[i]);
+            if (key > KEY_NEG_INF && (key >> 24) == prefix)
+                atomicAdd(&hist4[((key >> 16) & 0xff) * 4 + bank], 1);
+        }
+        __syncthreads();
+        if (warp == 0)
+            topk_find_bucket_banked(hist4, need, lane, sh_res);
+        __syncthreads();
+        need -= sh_res[1];
+        const int cnt16 = sh_res[2];
+        prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+
+        if (cnt16 <= TOPK_LDS_KEYS_CAP * 2)
+        {
+            // Fast path B (3 global sweeps): Pass 2 collects low 16 bits into LDS; Pass 3 in LDS.
+            uint16_t* lds_lo = (uint16_t*) lds_keys;
+            hist4[t] = 0;
+            if (t == 0) *sh_n_cand = 0;
+            __syncthreads();
+            for (int i = t; i < T8; i += TOPK_THREADS)
+            {
+                key_t ks[8];
+                TS::load8(row_s, i, ks);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j)
+                {
+                    if (ks[j] > KEY_NEG_INF && (ks[j] >> 16) == prefix)
+                    {
+                        atomicAdd(&hist4[((ks[j] >> 8) & 0xff) * 4 + bank], 1);
+                        int pos = atomicAdd(sh_n_cand, 1);
+                        if (pos < TOPK_LDS_KEYS_CAP * 2) lds_lo[pos] = (uint16_t) (ks[j] & 0xffffu);
+                    }
+                }
+            }
+            for (int i = T8 * 8 + t; i < T; i += TOPK_THREADS)
+            {
+                const key_t key = TS::key(row_s[i]);
+                if (key > KEY_NEG_INF && (key >> 16) == prefix)
+                {
+                    atomicAdd(&hist4[((key >> 8) & 0xff) * 4 + bank], 1);
+                    int pos = atomicAdd(sh_n_cand, 1);
+                    if (pos < TOPK_LDS_KEYS_CAP * 2) lds_lo[pos] = (uint16_t) (key & 0xffffu);
+                }
+            }
+            __syncthreads();
+            if (warp == 0)
+                topk_find_bucket_banked(hist4, need, lane, sh_res);
+            __syncthreads();
+            need -= sh_res[1];
+            const uint16_t b1 = (uint16_t) max(sh_res[0], 0);
+            prefix = (key_t) ((prefix << 8) | (key_t) b1);
+            const int n_cand = min(*sh_n_cand, TOPK_LDS_KEYS_CAP * 2);
+
+            // Pass 3 (bits 7..0) in LDS
+            hist4[t] = 0;
+            __syncthreads();
+            for (int i = t; i < n_cand; i += TOPK_THREADS)
+            {
+                const uint16_t lo = lds_lo[i];
+                if ((lo >> 8) == b1)
+                    atomicAdd(&hist4[(lo & 0xff) * 4 + bank], 1);
+            }
+            __syncthreads();
+            if (warp == 0)
+                topk_find_bucket_banked(hist4, need, lane, sh_res);
+            __syncthreads();
+            need -= sh_res[1];
+            prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+            thresh = prefix;
+            n_eq_take = need;
+            return;
+        }
+
+        // Global fallback for Passes 2 & 3 (overflow past 2 * TOPK_LDS_KEYS_CAP)
+        #pragma unroll 1
+        for (int p = 2; p < 4; ++p)
+        {
+            const int shift = 8 * (3 - p);
+            hist4[t] = 0;
+            __syncthreads();
+            for (int i = t; i < T8; i += TOPK_THREADS)
+            {
+                key_t ks[8];
+                TS::load8(row_s, i, ks);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (ks[j] > KEY_NEG_INF && (ks[j] >> (shift + 8)) == prefix)
+                        atomicAdd(&hist4[((ks[j] >> shift) & 0xff) * 4 + bank], 1);
+            }
+            for (int i = T8 * 8 + t; i < T; i += TOPK_THREADS)
+            {
+                const key_t key = TS::key(row_s[i]);
+                if (key > KEY_NEG_INF && (key >> (shift + 8)) == prefix)
+                    atomicAdd(&hist4[((key >> shift) & 0xff) * 4 + bank], 1);
+            }
+            __syncthreads();
+            if (warp == 0)
+                topk_find_bucket_banked(hist4, need, lane, sh_res);
+            __syncthreads();
+            need -= sh_res[1];
+            prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+        }
+        thresh = prefix;
+        n_eq_take = need;
+        return;
     }
-    thresh = prefix;
-    n_eq_take = need;                           // ties at the threshold still needed
+    else
+    {
+        // fp16 (2 passes): 4-way banked histogram
+        hist4[t] = 0;
+        __syncthreads();
+        for (int i = t; i < T8; i += TOPK_THREADS)
+        {
+            key_t ks[8];
+            TS::load8(row_s, i, ks);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (ks[j] > KEY_NEG_INF) atomicAdd(&hist4[((ks[j] >> 8) & 0xff) * 4 + bank], 1);
+        }
+        for (int i = T8 * 8 + t; i < T; i += TOPK_THREADS)
+        {
+            const key_t key = TS::key(row_s[i]);
+            if (key > KEY_NEG_INF) atomicAdd(&hist4[((key >> 8) & 0xff) * 4 + bank], 1);
+        }
+        __syncthreads();
+        if (warp == 0)
+            topk_find_bucket_banked(hist4, need, lane, sh_res);
+        __syncthreads();
+        const int b1 = sh_res[0];
+        if (b1 < 0)
+            return;
+        need -= sh_res[1];
+        prefix = (key_t) b1;
+
+        hist4[t] = 0;
+        __syncthreads();
+        for (int i = t; i < T8; i += TOPK_THREADS)
+        {
+            key_t ks[8];
+            TS::load8(row_s, i, ks);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (ks[j] > KEY_NEG_INF && (ks[j] >> 8) == prefix)
+                    atomicAdd(&hist4[(ks[j] & 0xff) * 4 + bank], 1);
+        }
+        for (int i = T8 * 8 + t; i < T; i += TOPK_THREADS)
+        {
+            const key_t key = TS::key(row_s[i]);
+            if (key > KEY_NEG_INF && (key >> 8) == prefix)
+                atomicAdd(&hist4[(key & 0xff) * 4 + bank], 1);
+        }
+        __syncthreads();
+        if (warp == 0)
+            topk_find_bucket_banked(hist4, need, lane, sh_res);
+        __syncthreads();
+        need -= sh_res[1];
+        prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+        thresh = prefix;
+        n_eq_take = need;
+    }
 }
 
 // Selection mask of the 8 entries of slot i8 for one compaction pass (bit j = entry
@@ -255,16 +531,19 @@ void dsa_topk_kernel
     int lane = t % 32;
     int warp = t / 32;
     constexpr int NUM_WARPS = TOPK_THREADS / 32;
+    constexpr int LDS_KEYS_N = (TopkScore<S>::PASSES == 4) ? TOPK_LDS_KEYS_CAP : 1;
 
-    __shared__ int hist[256];
+    __shared__ __align__(16) int hist[256 * 4];
+    __shared__ __align__(16) uint32_t lds_keys[LDS_KEYS_N];
     __shared__ int warp_cnt[NUM_WARPS];
     __shared__ int warp_off[NUM_WARPS];
-    __shared__ int sh_res[2];
+    __shared__ int sh_res[3];
+    __shared__ int sh_n_cand;
     __shared__ int sh_tile_total;
 
     typename TopkScore<S>::key_t thresh;
     int n_eq_take;
-    topk_radix_select<VEC, S>(row_s, T, k, hist, sh_res, thresh, n_eq_take);
+    topk_radix_select<VEC, S>(row_s, T, k, hist, sh_res, lds_keys, &sh_n_cand, thresh, n_eq_take);
 
     // Ordered compaction, 8 elements per thread per tile (16-byte loads).
     // Position of element i is (tile, warp, lane, intra-lane bit). Monotonic in i, so
@@ -343,8 +622,14 @@ Candidates are stored span-major with in-span ascending order, so the merge's or
 compaction resolves ties in ascending global index order, identical to the legacy kernel.
 */
 
+#if defined(USE_ROCM)
+#define TOPK_SPLIT_G 64
+#define TOPK_SPLIT_MIN_T 8192
+#else
 #define TOPK_SPLIT_G 32
 #define TOPK_SPLIT_MIN_T 32768
+#endif
+#define TOPK_TILE_MAX_G 32
 #define TOPK_SPLIT_MAX_R 16
 #define TOPK_SPLIT_MAX_KPAD 4096
 
@@ -427,16 +712,19 @@ void dsa_topk_split_kernel
     int lane = t % 32;
     int warp = t / 32;
     constexpr int NUM_WARPS = TOPK_THREADS / 32;
+    constexpr int LDS_KEYS_N = (TopkScore<S>::PASSES == 4) ? TOPK_LDS_KEYS_CAP : 1;
 
-    __shared__ int hist[256];
+    __shared__ __align__(16) int hist[256 * 4];
+    __shared__ __align__(16) uint32_t lds_keys[LDS_KEYS_N];
     __shared__ int warp_cnt[NUM_WARPS];
     __shared__ int warp_off[NUM_WARPS];
-    __shared__ int sh_res[2];
+    __shared__ int sh_res[3];
+    __shared__ int sh_n_cand;
     __shared__ int sh_tile_total;
 
     typename TopkScore<S>::key_t thresh;
     int n_eq_take;
-    topk_radix_select<VEC, S>(row_s, Tl, k, hist, sh_res, thresh, n_eq_take);
+    topk_radix_select<VEC, S>(row_s, Tl, k, hist, sh_res, lds_keys, &sh_n_cand, thresh, n_eq_take);
 
     const int n_slots = (Tl + 7) >> 3;
     const int n_tiles = (n_slots + TOPK_THREADS - 1) / TOPK_THREADS;
@@ -525,112 +813,323 @@ void dsa_topk_merge_kernel
     int t = threadIdx.x;
     int lane = t % 32;
     int warp = t / 32;
+    const int bank = t & 3;
     constexpr int NUM_WARPS = TOPK_THREADS / 32;
+    constexpr int LDS_KEYS_N = (TS::PASSES == 4) ? TOPK_LDS_KEYS_CAP : 1;
 
-    __shared__ int hist[256];
+    __shared__ __align__(16) int hist[256 * 4];
+    __shared__ __align__(16) uint32_t lds_keys[LDS_KEYS_N];
     __shared__ int cnt_sh[TOPK_SPLIT_G];
+    __shared__ int off_sh[TOPK_SPLIT_G + 1];
     __shared__ int warp_cnt[NUM_WARPS];
     __shared__ int warp_off[NUM_WARPS];
-    __shared__ int sh_res[2];
+    __shared__ int sh_res[3];
+    __shared__ int sh_n_cand;
     __shared__ int sh_tile_total;
 
     if (t < G) cnt_sh[t] = row_cnt[t];
     __syncthreads();
+    if (t == 0)
+    {
+        int sum = 0;
+        for (int g = 0; g < G; ++g)
+        {
+            off_sh[g] = sum;
+            sum += cnt_sh[g];
+        }
+        off_sh[G] = sum;
+    }
+    __syncthreads();
 
-    int total = 0;
-    for (int g = 0; g < G; ++g) total += cnt_sh[g];
+    const int total = off_sh[G];
 
     if (total >= k)
     {
-        // Radix select over the candidates (all finite by construction), one histogram
-        // pass per key byte as in topk_radix_select
+        // Flat 1024-thread radix select over the merged candidate list (all finite by
+        // construction), using 4-way banked histograms and LDS trailing-pass resolution
+        // for fp32 so all threads stay active across every span.
         key_t prefix = 0;
         int need = k;
-        #pragma unroll 1
-        for (int p = 0; p < TS::PASSES; ++p)
+
+        if constexpr (TS::PASSES == 4)
         {
-            const int shift = 8 * (TS::PASSES - 1 - p);
-            if (t < 256) hist[t] = 0;
+            // Pass 0 (bits 31..24)
+            hist[t] = 0;
             __syncthreads();
-            for (int g = 0; g < G; ++g)
+            for (int p = t; p < total; p += TOPK_THREADS)
             {
-                int cg = cnt_sh[g];
-                for (int i = t; i < cg; i += TOPK_THREADS)
-                {
-                    const key_t key = TS::key(row_scr[g * k_pad + i]);
-                    const key_t hi = p == 0 ? (key_t) 0 : (key_t) (key >> (shift + 8));
-                    if (hi == prefix) atomicAdd(&hist[(key >> shift) & 0xff], 1);
-                }
+                int g = topk_find_span(off_sh, G, p);
+                const key_t key = TS::key(row_scr[(size_t) g * k_pad + (p - off_sh[g])]);
+                atomicAdd(&hist[((key >> 24) & 0xff) * 4 + bank], 1);
             }
             __syncthreads();
             if (warp == 0)
-                topk_find_bucket(hist, need, lane, sh_res);
+                topk_find_bucket_banked(hist, need, lane, sh_res);
+            __syncthreads();
+            need -= sh_res[1];
+            const int cnt8 = sh_res[2];
+            prefix = (key_t) max(sh_res[0], 0);
+
+            if (cnt8 <= TOPK_LDS_KEYS_CAP)
+            {
+                // Pass 1 (bits 23..16) + collect matching keys into LDS
+                hist[t] = 0;
+                if (t == 0) sh_n_cand = 0;
+                __syncthreads();
+                for (int p = t; p < total; p += TOPK_THREADS)
+                {
+                    int g = topk_find_span(off_sh, G, p);
+                    const key_t key = TS::key(row_scr[(size_t) g * k_pad + (p - off_sh[g])]);
+                    if ((key >> 24) == prefix)
+                    {
+                        atomicAdd(&hist[((key >> 16) & 0xff) * 4 + bank], 1);
+                        int pos = atomicAdd(&sh_n_cand, 1);
+                        if (pos < TOPK_LDS_KEYS_CAP) lds_keys[pos] = key;
+                    }
+                }
+                __syncthreads();
+                if (warp == 0)
+                    topk_find_bucket_banked(hist, need, lane, sh_res);
+                __syncthreads();
+                need -= sh_res[1];
+                prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+                const int n_cand = min(sh_n_cand, TOPK_LDS_KEYS_CAP);
+
+                // Pass 2 (bits 15..8) in LDS
+                hist[t] = 0;
+                __syncthreads();
+                for (int i = t; i < n_cand; i += TOPK_THREADS)
+                {
+                    const uint32_t key = lds_keys[i];
+                    if ((key >> 16) == prefix)
+                        atomicAdd(&hist[((key >> 8) & 0xff) * 4 + bank], 1);
+                }
+                __syncthreads();
+                if (warp == 0)
+                    topk_find_bucket_banked(hist, need, lane, sh_res);
+                __syncthreads();
+                need -= sh_res[1];
+                prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+
+                // Pass 3 (bits 7..0) in LDS
+                hist[t] = 0;
+                __syncthreads();
+                for (int i = t; i < n_cand; i += TOPK_THREADS)
+                {
+                    const uint32_t key = lds_keys[i];
+                    if ((key >> 8) == prefix)
+                        atomicAdd(&hist[(key & 0xff) * 4 + bank], 1);
+                }
+                __syncthreads();
+                if (warp == 0)
+                    topk_find_bucket_banked(hist, need, lane, sh_res);
+                __syncthreads();
+                need -= sh_res[1];
+                prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+            }
+            else
+            {
+                // Global Pass 1 (bits 23..16)
+                hist[t] = 0;
+                __syncthreads();
+                for (int p = t; p < total; p += TOPK_THREADS)
+                {
+                    int g = topk_find_span(off_sh, G, p);
+                    const key_t key = TS::key(row_scr[(size_t) g * k_pad + (p - off_sh[g])]);
+                    if ((key >> 24) == prefix)
+                        atomicAdd(&hist[((key >> 16) & 0xff) * 4 + bank], 1);
+                }
+                __syncthreads();
+                if (warp == 0)
+                    topk_find_bucket_banked(hist, need, lane, sh_res);
+                __syncthreads();
+                need -= sh_res[1];
+                const int cnt16 = sh_res[2];
+                prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+
+                if (cnt16 <= TOPK_LDS_KEYS_CAP * 2)
+                {
+                    uint16_t* lds_lo = (uint16_t*) lds_keys;
+                    hist[t] = 0;
+                    if (t == 0) sh_n_cand = 0;
+                    __syncthreads();
+                    for (int p = t; p < total; p += TOPK_THREADS)
+                    {
+                        int g = topk_find_span(off_sh, G, p);
+                        const key_t key = TS::key(row_scr[(size_t) g * k_pad + (p - off_sh[g])]);
+                        if ((key >> 16) == prefix)
+                        {
+                            atomicAdd(&hist[((key >> 8) & 0xff) * 4 + bank], 1);
+                            int pos = atomicAdd(&sh_n_cand, 1);
+                            if (pos < TOPK_LDS_KEYS_CAP * 2) lds_lo[pos] = (uint16_t) (key & 0xffffu);
+                        }
+                    }
+                    __syncthreads();
+                    if (warp == 0)
+                        topk_find_bucket_banked(hist, need, lane, sh_res);
+                    __syncthreads();
+                    need -= sh_res[1];
+                    const uint16_t b1 = (uint16_t) max(sh_res[0], 0);
+                    prefix = (key_t) ((prefix << 8) | (key_t) b1);
+                    const int n_cand = min(sh_n_cand, TOPK_LDS_KEYS_CAP * 2);
+
+                    hist[t] = 0;
+                    __syncthreads();
+                    for (int i = t; i < n_cand; i += TOPK_THREADS)
+                    {
+                        const uint16_t lo = lds_lo[i];
+                        if ((lo >> 8) == b1)
+                            atomicAdd(&hist[(lo & 0xff) * 4 + bank], 1);
+                    }
+                    __syncthreads();
+                    if (warp == 0)
+                        topk_find_bucket_banked(hist, need, lane, sh_res);
+                    __syncthreads();
+                    need -= sh_res[1];
+                    prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+                }
+                else
+                {
+                    #pragma unroll 1
+                    for (int pass_r = 2; pass_r < 4; ++pass_r)
+                    {
+                        const int shift = 8 * (3 - pass_r);
+                        hist[t] = 0;
+                        __syncthreads();
+                        for (int p = t; p < total; p += TOPK_THREADS)
+                        {
+                            int g = topk_find_span(off_sh, G, p);
+                            const key_t key = TS::key(row_scr[(size_t) g * k_pad + (p - off_sh[g])]);
+                            if ((key >> (shift + 8)) == prefix)
+                                atomicAdd(&hist[((key >> shift) & 0xff) * 4 + bank], 1);
+                        }
+                        __syncthreads();
+                        if (warp == 0)
+                            topk_find_bucket_banked(hist, need, lane, sh_res);
+                        __syncthreads();
+                        need -= sh_res[1];
+                        prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
+                    }
+                }
+            }
+        }
+        else
+        {
+            // fp16 (2 passes)
+            hist[t] = 0;
+            __syncthreads();
+            for (int p = t; p < total; p += TOPK_THREADS)
+            {
+                int g = topk_find_span(off_sh, G, p);
+                const key_t key = TS::key(row_scr[(size_t) g * k_pad + (p - off_sh[g])]);
+                atomicAdd(&hist[((key >> 8) & 0xff) * 4 + bank], 1);
+            }
+            __syncthreads();
+            if (warp == 0)
+                topk_find_bucket_banked(hist, need, lane, sh_res);
+            __syncthreads();
+            need -= sh_res[1];
+            prefix = (key_t) max(sh_res[0], 0);
+
+            hist[t] = 0;
+            __syncthreads();
+            for (int p = t; p < total; p += TOPK_THREADS)
+            {
+                int g = topk_find_span(off_sh, G, p);
+                const key_t key = TS::key(row_scr[(size_t) g * k_pad + (p - off_sh[g])]);
+                if ((key >> 8) == prefix)
+                    atomicAdd(&hist[(key & 0xff) * 4 + bank], 1);
+            }
+            __syncthreads();
+            if (warp == 0)
+                topk_find_bucket_banked(hist, need, lane, sh_res);
             __syncthreads();
             need -= sh_res[1];
             prefix = (key_t) ((prefix << 8) | (key_t) max(sh_res[0], 0));
         }
+
         const key_t thresh = prefix;
         const int n_eq_take = need;
 
-        // Ordered compaction over candidates, span-major = ascending global index. One
-        // candidate per thread per tile; tie order matches the legacy kernel exactly
+        // Vectorized ordered compaction across all spans: 8 virtual candidates per thread
+        // per tile (8192 candidates per 2-barrier tile instead of 2 barriers per span),
+        // preserving exact span-major ascending global index order and reading ws_idx only
+        // for selected elements.
+        const int n_slots = (total + 7) >> 3;
+        const int n_tiles = (n_slots + TOPK_THREADS - 1) / TOPK_THREADS;
         int base = 0;
         #pragma unroll 1
         for (int pass = 0; pass < 2; ++pass)
         {
             const int eq_start = base;
             const int cap_end = pass == 0 ? INT_MAX : eq_start + n_eq_take;
-            for (int g = 0; g < G && base < cap_end; ++g)
+            for (int t0 = 0; t0 < n_tiles && base < cap_end; ++t0)
             {
-                int cg = cnt_sh[g];
-                for (int c0 = 0; c0 < cg && base < cap_end; c0 += TOPK_THREADS)
+                const int i8 = t0 * TOPK_THREADS + t;
+                const int p0 = i8 * 8;
+                unsigned m = 0;
+                int sel_g[8];
+                int sel_i[8];
+                S sel_s[8];
+                if (p0 < total)
                 {
-                    int i = c0 + t;
-                    int gidx = -1;
-                    S gscr = S();
-                    bool sel = false;
-                    if (i < cg)
+                    int g = topk_find_span(off_sh, G, p0);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j)
                     {
-                        gidx = row_ws[g * k_pad + i];
-                        gscr = row_scr[g * k_pad + i];
-                        key_t key = TS::key(gscr);
-                        sel = pass == 0 ? (key > thresh) : (key == thresh);
+                        int p = p0 + j;
+                        if (p >= total) break;
+                        while (p >= off_sh[g + 1]) ++g;
+                        int idx_in_g = p - off_sh[g];
+                        S sv = row_scr[(size_t) g * k_pad + idx_in_g];
+                        key_t key = TS::key(sv);
+                        bool sel = (pass == 0) ? (key > thresh) : (key == thresh);
+                        if (sel)
+                        {
+                            m |= 1u << j;
+                            sel_g[j] = g;
+                            sel_i[j] = idx_in_g;
+                            sel_s[j] = sv;
+                        }
                     }
-                    int c = sel ? 1 : 0;
-                    int incl = c;
+                }
+                int c = __popc(m);
+                int incl = c;
+                #pragma unroll
+                for (int o = 1; o < 32; o <<= 1)
+                {
+                    int n = __shfl_up_sync(0xffffffffu, incl, o);
+                    if (lane >= o) incl += n;
+                }
+                if (lane == 31) warp_cnt[warp] = incl;
+                __syncthreads();
+                if (warp == 0)
+                {
+                    int wc = lane < NUM_WARPS ? warp_cnt[lane] : 0;
+                    int wincl = wc;
                     #pragma unroll
                     for (int o = 1; o < 32; o <<= 1)
                     {
-                        int n = __shfl_up_sync(0xffffffffu, incl, o);
-                        if (lane >= o) incl += n;
+                        int n = __shfl_up_sync(0xffffffffu, wincl, o);
+                        if (lane >= o) wincl += n;
                     }
-                    if (lane == 31) warp_cnt[warp] = incl;
-                    __syncthreads();
-                    if (warp == 0)
-                    {
-                        int wc = lane < NUM_WARPS ? warp_cnt[lane] : 0;
-                        int wincl = wc;
-                        #pragma unroll
-                        for (int o = 1; o < 32; o <<= 1)
-                        {
-                            int n = __shfl_up_sync(0xffffffffu, wincl, o);
-                            if (lane >= o) wincl += n;
-                        }
-                        if (lane < NUM_WARPS) warp_off[lane] = wincl - wc;
-                        if (lane == 31) sh_tile_total = wincl;
-                    }
-                    __syncthreads();
-                    if (sel)
-                    {
-                        int obase = base + warp_off[warp] + (incl - c);
-                        if (obase < cap_end)
-                        {
-                            row_o[obase] = gidx;
-                            if (row_os) row_os[obase] = gscr;
-                        }
-                    }
-                    base += sh_tile_total;
+                    if (lane < NUM_WARPS) warp_off[lane] = wincl - wc;
+                    if (lane == 31) sh_tile_total = wincl;
                 }
+                __syncthreads();
+                int obase = base + warp_off[warp] + (incl - c);
+                while (m)
+                {
+                    int j = __ffs((int) m) - 1;
+                    m &= m - 1;
+                    if (obase < cap_end)
+                    {
+                        row_o[obase] = row_ws[(size_t) sel_g[j] * k_pad + sel_i[j]];
+                        if (row_os) row_os[obase] = sel_s[j];
+                    }
+                    ++obase;
+                }
+                base += sh_tile_total;
             }
             if (pass == 1)
                 base = min(base, cap_end);
@@ -641,21 +1140,17 @@ void dsa_topk_merge_kernel
     }
     else
     {
-        // Fewer candidates than k: emit them all in order, pad the rest
-        int base = 0;
-        for (int g = 0; g < G; ++g)
+        // Fewer candidates than k: emit them all in flat span-major order, pad the rest
+        for (int p = t; p < total; p += TOPK_THREADS)
         {
-            int cg = cnt_sh[g];
-            for (int i = t; i < cg; i += TOPK_THREADS)
-            {
-                row_o[base + i] = row_ws[g * k_pad + i];
-                if (row_os) row_os[base + i] = row_scr[g * k_pad + i];
-            }
-            base += cg;
+            int g = topk_find_span(off_sh, G, p);
+            int idx_in_g = p - off_sh[g];
+            row_o[p] = row_ws[(size_t) g * k_pad + idx_in_g];
+            if (row_os) row_os[p] = row_scr[(size_t) g * k_pad + idx_in_g];
         }
-        for (int j = base + t; j < k_pad; j += TOPK_THREADS)
+        for (int j = total + t; j < k_pad; j += TOPK_THREADS)
             row_o[j] = -1;
-        if (out_cnt && t == 0) out_cnt[(size_t) blockIdx.x * out_cnt_stride] = base;
+        if (out_cnt && t == 0) out_cnt[(size_t) blockIdx.x * out_cnt_stride] = total;
     }
 }
 
@@ -687,7 +1182,11 @@ static void dsa_topk_launch
         // Enough spans to cut the candidate count well below T, few enough that the merge
         // stays cheap. Computed from the launch-time T: graphs capture at full static width,
         // so replays with a smaller patched T just leave trailing spans empty
+#if defined(USE_ROCM)
+        int G = min(TOPK_SPLIT_G, max(2, T / (4 * max(k, 1))));
+#else
         int G = min(TOPK_SPLIT_G, max(2, T / (8 * max(k, 1))));
+#endif
         at::Tensor& ws = dsa_topk_ws(scores.device().index());
         int* ws_idx = (int*) ws.data_ptr();
         int* ws_cnt = ws_idx + (size_t) TOPK_SPLIT_MAX_R * TOPK_SPLIT_G * TOPK_SPLIT_MAX_KPAD;
@@ -841,7 +1340,7 @@ void dsa_topk_tile
     int G = ws_idx.size(1);
     int k_pad = ws_idx.size(2);
     TORCH_CHECK(ws_idx.size(0) == R && ws_cnt.size(0) == R && ws_cnt.size(1) == G, "dsa_topk_tile: workspace rows/slots mismatch");
-    TORCH_CHECK(slot >= 0 && slot < G && k <= k_pad && G <= TOPK_SPLIT_G, "dsa_topk_tile: bad slot / k");
+    TORCH_CHECK(slot >= 0 && slot < G && k <= k_pad && G <= TOPK_TILE_MAX_G, "dsa_topk_tile: bad slot / k");
     TORCH_CHECK(k >= 0, "dsa_topk_tile: negative k");
     if (!R) return;
     // k == 0 (or an empty tile) contributes no candidates
@@ -880,7 +1379,7 @@ void dsa_topk_merge_tiles
     int R = ws_idx.size(0);
     int G = ws_idx.size(1);
     int k_pad = ws_idx.size(2);
-    TORCH_CHECK(out_idx.size(0) == R && out_idx.size(1) == k_pad && k <= k_pad && G <= TOPK_SPLIT_G,
+    TORCH_CHECK(out_idx.size(0) == R && out_idx.size(1) == k_pad && k <= k_pad && G <= TOPK_TILE_MAX_G,
                 "dsa_topk_merge_tiles: shape mismatch");
     TORCH_CHECK(ws_scr.sizes() == ws_idx.sizes() && ws_cnt.dim() == 2 && ws_cnt.size(0) == R && ws_cnt.size(1) == G,
                 "dsa_topk_merge_tiles: workspace shape mismatch");

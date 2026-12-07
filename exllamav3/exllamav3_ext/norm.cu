@@ -570,6 +570,7 @@ void gated_rms_norm_kernel
     constexpr bool output_fp16 = std::is_same_v<output_t, half>;
     constexpr bool weight_bf16 = std::is_same_v<weight_t, bfloat16>;
     constexpr bool gate_fp32   = std::is_same_v<gate_t,   float>;
+    constexpr bool gate_fp16   = std::is_same_v<gate_t,   half>;
 
     int t = threadIdx.x;
     int warp_id = threadIdx.x / 32;
@@ -589,8 +590,9 @@ void gated_rms_norm_kernel
         if (gate_first)
         {
             float4 g4;
-            if constexpr (gate_fp32)   read_float4   (g4, ((const float4*)    (g + row_off)) + column);
-            else                       read_bfloat164(g4, ((const bfloat164*) (g + row_off)) + column);
+            if constexpr (gate_fp32)      read_float4      (g4, ((const float4*)    (g + row_off)) + column);
+            else if constexpr (gate_fp16) read_half4<false>(g4, ((const half4*)     (g + row_off)) + column);
+            else                          read_bfloat164   (g4, ((const bfloat164*) (g + row_off)) + column);
             x4.x *= _gate_fn(g4.x);
             x4.y *= _gate_fn(g4.y);
             x4.z *= _gate_fn(g4.z);
@@ -611,10 +613,11 @@ void gated_rms_norm_kernel
         float4 g4;
 
         read_bfloat164(x4, ((const bfloat164*) (x + row_off)) + column);
-        if constexpr (weight_bf16) read_bfloat164(w4, ((const bfloat164*) w_row) + column);
-        else                       read_float4   (w4, ((const float4*)    w_row) + column);
-        if constexpr (gate_fp32)   read_float4   (g4, ((const float4*)    (g + row_off)) + column);
-        else                       read_bfloat164(g4, ((const bfloat164*) (g + row_off)) + column);
+        if constexpr (weight_bf16)    read_bfloat164   (w4, ((const bfloat164*) w_row) + column);
+        else                          read_float4      (w4, ((const float4*)    w_row) + column);
+        if constexpr (gate_fp32)      read_float4      (g4, ((const float4*)    (g + row_off)) + column);
+        else if constexpr (gate_fp16) read_half4<false>(g4, ((const half4*)     (g + row_off)) + column);
+        else                          read_bfloat164   (g4, ((const bfloat164*) (g + row_off)) + column);
 
         if (constant_bias != 0.0f)
         {
@@ -646,6 +649,85 @@ void gated_rms_norm_kernel
         if constexpr (output_fp16) write_half4(x4, ((half4*) (y + row_off)) + column);
         if constexpr (output_fp32) write_float4(x4, ((float4*) (y + row_off)) + column);
     }
+    #undef _gate_fn
+}
+
+// Fast path for dim == 128 (GDN / KDA head norm): 4 rows per 128-thread workgroup (4 wave32s,
+// 1 wave32 per row, 4 elements per lane), zero LDS, single read of x, g, and w kept in VGPRs.
+template <typename output_t, typename weight_t, typename gate_t>
+__global__ __launch_bounds__(128)
+void gated_rms_norm_128_kernel
+(
+    const bfloat16* __restrict__ x,
+    const weight_t* __restrict__ w,
+    output_t* __restrict__ y,
+    const gate_t* __restrict__ g,
+    const float epsilon,
+    const int rows,
+    const float constant_bias,
+    const int w_groups,
+    const bool gate_first,
+    const int gate_act
+)
+{
+    #define _gate_fn(v) (gate_act == 1 ? _sigmoid_f(v) : _silu(v))
+    constexpr bool output_fp32 = std::is_same_v<output_t, float>;
+    constexpr bool output_fp16 = std::is_same_v<output_t, half>;
+    constexpr bool weight_bf16 = std::is_same_v<weight_t, bfloat16>;
+    constexpr bool gate_fp32   = std::is_same_v<gate_t,   float>;
+    constexpr bool gate_fp16   = std::is_same_v<gate_t,   half>;
+
+    const int warp_id = threadIdx.x / 32;
+    const int lane_id = threadIdx.x % 32;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows) return;
+
+    const size_t row_off = (size_t) row * 128;
+    const weight_t* w_row = w + (size_t) (row % w_groups) * 128;
+
+    float4 x4, w4, g4;
+    read_bfloat164(x4, ((const bfloat164*) (x + row_off)) + lane_id);
+    if constexpr (weight_bf16)    read_bfloat164   (w4, ((const bfloat164*) w_row) + lane_id);
+    else                          read_float4      (w4, ((const float4*)    w_row) + lane_id);
+    if constexpr (gate_fp32)      read_float4      (g4, ((const float4*)    (g + row_off)) + lane_id);
+    else if constexpr (gate_fp16) read_half4<false>(g4, ((const half4*)     (g + row_off)) + lane_id);
+    else                          read_bfloat164   (g4, ((const bfloat164*) (g + row_off)) + lane_id);
+
+    if (gate_first)
+    {
+        x4.x *= _gate_fn(g4.x);
+        x4.y *= _gate_fn(g4.y);
+        x4.z *= _gate_fn(g4.z);
+        x4.w *= _gate_fn(g4.w);
+    }
+
+    float sum = sum_sq4(0.0f, x4);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, offset);
+
+    float rmf = rsqrtf(sum * (1.0f / 128.0f) + epsilon);
+
+    if (constant_bias != 0.0f)
+    {
+        w4.x += constant_bias;
+        w4.y += constant_bias;
+        w4.z += constant_bias;
+        w4.w += constant_bias;
+    }
+
+    apply4(x4, w4, rmf);
+
+    if (!gate_first)
+    {
+        x4.x *= _gate_fn(g4.x);
+        x4.y *= _gate_fn(g4.y);
+        x4.z *= _gate_fn(g4.z);
+        x4.w *= _gate_fn(g4.w);
+    }
+
+    if constexpr (output_fp16) write_half4(x4, ((half4*) (y + row_off)) + lane_id);
+    if constexpr (output_fp32) write_float4(x4, ((float4*) (y + row_off)) + lane_id);
     #undef _gate_fn
 }
 
@@ -707,42 +789,62 @@ void gated_rms_norm_gr
     auto tg = g.dtype();
 
     // Launch macro
-    #define __(_tx, __tx, _tw, __tw, _ty, __ty, _tg, __tg, _small, __num_threads)               \
-    if (small == _small && tx == at::_tx && tw == at::_tw && ty == at::_ty && tg == at::_tg)    \
+    #define __(_tw, __tw, _ty, __ty, _tg, __tg)                                                 \
+    if (tx == at::kBFloat16 && tw == at::_tw && ty == at::_ty && tg == at::_tg)                 \
     {                                                                                           \
-        if (rows) gated_rms_norm_kernel<__num_threads><<<gridDim, blockDim, 0, stream>>>        \
-        (                                                                                       \
-            (const __tx*) x.data_ptr(),                                                         \
-            (const __tw*) w.data_ptr(),                                                         \
-            (__ty*) y.data_ptr(),                                                               \
-            (const __tg*) g.data_ptr(),                                                         \
-            epsilon,                                                                            \
-            rows,                                                                               \
-            dim,                                                                                \
-            constant_bias,                                                                      \
-            w_groups,                                                                           \
-            gate_first,                                                                         \
-            gate_act                                                                            \
-        );                                                                                      \
+        if (rows)                                                                               \
+        {                                                                                       \
+            if (dim == 128)                                                                     \
+            {                                                                                   \
+                dim3 g128(CEIL_DIVIDE(rows, 4), 1, 1);                                          \
+                dim3 b128(128, 1, 1);                                                           \
+                gated_rms_norm_128_kernel<<<g128, b128, 0, stream>>>                            \
+                (                                                                               \
+                    (const bfloat16*) x.data_ptr(),                                             \
+                    (const __tw*) w.data_ptr(),                                                 \
+                    (__ty*) y.data_ptr(),                                                       \
+                    (const __tg*) g.data_ptr(),                                                 \
+                    epsilon, rows, constant_bias, w_groups, gate_first, gate_act                \
+                );                                                                              \
+            }                                                                                   \
+            else if (small)                                                                     \
+            {                                                                                   \
+                gated_rms_norm_kernel<32><<<gridDim, blockDim, 0, stream>>>                     \
+                (                                                                               \
+                    (const bfloat16*) x.data_ptr(),                                             \
+                    (const __tw*) w.data_ptr(),                                                 \
+                    (__ty*) y.data_ptr(),                                                       \
+                    (const __tg*) g.data_ptr(),                                                 \
+                    epsilon, rows, dim, constant_bias, w_groups, gate_first, gate_act           \
+                );                                                                              \
+            }                                                                                   \
+            else                                                                                \
+            {                                                                                   \
+                gated_rms_norm_kernel<NUM_THREADS><<<gridDim, blockDim, 0, stream>>>            \
+                (                                                                               \
+                    (const bfloat16*) x.data_ptr(),                                             \
+                    (const __tw*) w.data_ptr(),                                                 \
+                    (__ty*) y.data_ptr(),                                                       \
+                    (const __tg*) g.data_ptr(),                                                 \
+                    epsilon, rows, dim, constant_bias, w_groups, gate_first, gate_act           \
+                );                                                                              \
+            }                                                                                   \
+        }                                                                                       \
     }
 
-    //      x_type_____________  w_type_____________  y_type_______  g_type_____________  small  num_threads
-         __(kBFloat16, bfloat16, kFloat,    float,    kHalf,  half,  kBFloat16, bfloat16, true,  32         )
-    else __(kBFloat16, bfloat16, kFloat,    float,    kHalf,  half,  kBFloat16, bfloat16, false, NUM_THREADS)
-    else __(kBFloat16, bfloat16, kFloat,    float,    kFloat, float, kBFloat16, bfloat16, true,  32         )
-    else __(kBFloat16, bfloat16, kFloat,    float,    kFloat, float, kBFloat16, bfloat16, false, NUM_THREADS)
-    else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kHalf,  half,  kBFloat16, bfloat16, true,  32         )
-    else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kHalf,  half,  kBFloat16, bfloat16, false, NUM_THREADS)
-    else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kFloat, float, kBFloat16, bfloat16, true,  32         )
-    else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kFloat, float, kBFloat16, bfloat16, false, NUM_THREADS)
-    else __(kBFloat16, bfloat16, kFloat,    float,    kHalf,  half,  kFloat,    float,    true,  32         )
-    else __(kBFloat16, bfloat16, kFloat,    float,    kHalf,  half,  kFloat,    float,    false, NUM_THREADS)
-    else __(kBFloat16, bfloat16, kFloat,    float,    kFloat, float, kFloat,    float,    true,  32         )
-    else __(kBFloat16, bfloat16, kFloat,    float,    kFloat, float, kFloat,    float,    false, NUM_THREADS)
-    else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kHalf,  half,  kFloat,    float,    true,  32         )
-    else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kHalf,  half,  kFloat,    float,    false, NUM_THREADS)
-    else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kFloat, float, kFloat,    float,    true,  32         )
-    else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kFloat, float, kFloat,    float,    false, NUM_THREADS)
+    //      w_type_____________  y_type_______  g_type_____________
+         __(kFloat,    float,    kHalf,  half,  kBFloat16, bfloat16)
+    else __(kFloat,    float,    kFloat, float, kBFloat16, bfloat16)
+    else __(kBFloat16, bfloat16, kHalf,  half,  kBFloat16, bfloat16)
+    else __(kBFloat16, bfloat16, kFloat, float, kBFloat16, bfloat16)
+    else __(kFloat,    float,    kHalf,  half,  kFloat,    float   )
+    else __(kFloat,    float,    kFloat, float, kFloat,    float   )
+    else __(kBFloat16, bfloat16, kHalf,  half,  kFloat,    float   )
+    else __(kBFloat16, bfloat16, kFloat, float, kFloat,    float   )
+    else __(kFloat,    float,    kHalf,  half,  kHalf,     half    )
+    else __(kFloat,    float,    kFloat, float, kHalf,     half    )
+    else __(kBFloat16, bfloat16, kHalf,  half,  kHalf,     half    )
+    else __(kBFloat16, bfloat16, kFloat, float, kHalf,     half    )
 
     else TORCH_CHECK(false, "gated_rms_norm: Invalid datatypes for input/output");
     #undef __

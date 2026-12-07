@@ -249,6 +249,7 @@ class PLELayer(Module):
             self._dec_key_buf = None
             self._dec_val_buf = None
             self._dec_history = None
+            self._last_rsl_slots = None
             return
 
         # In a TP worker the submodules arrive prebuilt (imported from the parent process)
@@ -329,6 +330,7 @@ class PLELayer(Module):
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
+        self._last_rsl_slots = None
 
     @override
     def load(self, device: torch.device, **kwargs):
@@ -357,6 +359,7 @@ class PLELayer(Module):
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
+        self._last_rsl_slots = None
         self.branch_scales = None
 
     @override
@@ -746,15 +749,45 @@ class PLELayer(Module):
             n = input_ids.shape[0] * input_ids.shape[1]
             if n < PREFETCH_MIN_TOKENS:
                 tbl = self.ple_embedding.table
-                if tbl is None or not tbl.on_disk or tbl._decode_warm_streak >= 4:
+                if tbl is None or not tbl.on_disk:
                     return
-                if _ple_decode_fast and input_ids.shape[0] == 1 and input_ids.shape[1] == 1 and not self.stateless:
-                    history, _, _ = self._build_decode_history(int(input_ids.item()), params)
-                    if history is not None:
+                if 0 < n <= 64:
+                    if _ple_decode_fast and input_ids.shape[0] == 1 and input_ids.shape[1] == 1 and not self.stateless:
+                        history, _, _ = self._build_decode_history(int(input_ids.item()), params)
+                        if history is not None:
+                            self.ple_embedding.prefetch_decode(history)
+                    else:
+                        history, _, _ = self._state_history(self._prepare_ids(input_ids), params)
                         self.ple_embedding.prefetch_decode(history)
                 return
         history, _, _ = self._state_history(self._prepare_ids(input_ids), params)
         self.ple_embedding.prefetch(history)
+
+    def prefetch_tokens(self, ids: list[int]):
+        """Hint the OS page cache for disk-streamed n-gram rows of newly sampled tokens ahead of
+        the next forward, using the recurrent slot context from the just-completed forward."""
+        if not ids or self.stateless or self._last_rsl_slots is None or self.stub:
+            return
+        tbl = self.ple_embedding.table
+        if tbl is None or not tbl.on_disk:
+            return
+        rsl, slots = self._last_rsl_slots
+        if rsl.device is None or len(ids) != len(slots):
+            return
+        _, id_state = rsl.get_state_tensors()
+        ctx = self.ple_embedding.context_len
+        if len(ids) == 1:
+            if self._dec_history is None or self._dec_history.shape[1] != ctx + 1:
+                self._dec_history = torch.empty((1, ctx + 1), dtype = torch.int64)
+            self._dec_history[0, :ctx].copy_(id_state[slots[0], :ctx])
+            self._dec_history[0, ctx] = self._prepare_ids_scalar(ids[0])
+            self.ple_embedding.advise(self._dec_history)
+        elif len(ids) <= 64:
+            hist = torch.empty((len(ids), ctx + 1), dtype = torch.int64)
+            for i, (s, raw_tok) in enumerate(zip(slots, ids)):
+                hist[i, :ctx].copy_(id_state[s, :ctx])
+                hist[i, ctx] = self._prepare_ids_scalar(raw_tok)
+            self.ple_embedding.advise(hist)
 
     @override
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
@@ -844,6 +877,7 @@ class PLELayer(Module):
                     if id_state is not None:
                         ctx = self.ple_embedding.context_len
                         id_state[slot, :ctx].copy_(history[0, -ctx:])
+                        self._last_rsl_slots = (rsl, [slot])
                     if self.tp_owner is not None:
                         self.tp_collect(params["backend"], x)
                     return x
@@ -875,6 +909,7 @@ class PLELayer(Module):
                     if conv_stream is not None:
                         conv_state[s, :, :win].copy_(conv_stream[i, :, -win:])
                     id_state[s, :ctx].copy_(history[i, -ctx:])
+            self._last_rsl_slots = (rsl, slots)
         else:
             delta, _ = self.forward_streams(x, history, params)
         keep = params.pop("ple_keep_rows", None)

@@ -214,6 +214,21 @@ void gdn_ba_gemv_gr
     Graph* graph
 );
 
+// Fused fp16 GEMV + beta/g activation epilogue for split-projection GDN:
+// w_t is [2*H, k] (first H rows = b weights, next H rows = a weights).
+void gdn_ba_gemv_beta_g_gr
+(
+    const at::Tensor& x,            // [.., k] half
+    const at::Tensor& w_t,          // [2*H, k] half
+    const c10::optional<at::Tensor>& bias,  // [2*H] half
+    const at::Tensor& dt_bias,      // [H] bfloat16
+    const at::Tensor& a_log,        // [H] float or bfloat16
+    at::Tensor& beta,               // [.., H] bfloat16
+    at::Tensor& g,                  // [.., H] float
+    const float beta_scale,
+    Graph* graph
+);
+
 // Float-input fp16-weight GEMV for the KDA low-rank second stages (graph statics, no patching)
 void gdn_lowrank_gemv_f_gr
 (

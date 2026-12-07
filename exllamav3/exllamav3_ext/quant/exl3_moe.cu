@@ -440,7 +440,7 @@ void exl3_moe
 #if defined(USE_ROCM)
     if (pipe)
     {
-        // The pipelined kernel picks 16 / 32 / 64-row tiles per expert by itself (fixed-K instances), so the
+        // The pipelined kernel picks 16 / 32 / 64-row tiles per expert by itself (fixed-K and mixed K=2,3 instances), so the
         // caller's m_tile tier split runs through the same instance
         if (m_tile > 16)
             TORCH_CHECK(max_tokens_per_expert >= (size_t) m_tile, "exl3_moe: temp buffers hold fewer rows than the tile");

@@ -42,8 +42,9 @@
 #define EXL3_GEMV_SH_STRIDE 18
 #define EXL3_GEMV_SH_QUANT_U16 (16 * 8)
 
-static inline size_t exl3_gemv_smem_bytes(int warps_per_block)
+static inline size_t exl3_gemv_smem_bytes(int warps_per_block, int core = EXL3_GEMV_CORE_LDS)
 {
+    if (core != EXL3_GEMV_CORE_LDS) return 0;
     return (size_t) warps_per_block *
            (16 * EXL3_GEMV_SH_STRIDE * sizeof(half) +
             EXL3_GEMV_SH_QUANT_U16 * sizeof(uint16_t));
@@ -452,11 +453,15 @@ void exl3_gemv_dot_kernel
 
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
 
-    half* sh_b_dq = (half*) shared_mem;
-    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    half* my_sh_b = nullptr;
+    uint16_t* my_sh_b_quant = nullptr;
+    if (core == EXL3_GEMV_CORE_LDS)
+    {
+        half* sh_b_dq = (half*) shared_mem;
+        uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+        my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+        my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    }
 
     float accum = exl3_gemv_dot_tile_sel<bits, cb, false, true>
     (
@@ -498,9 +503,9 @@ void exl3_gemv_dot_kernel
 // reduction has a __syncthreads); the return value is the full dot product,
 // meaningful for warp 0 lanes 0-15 only.
 
-static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block)
+static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block, int core = EXL3_GEMV_CORE_LDS)
 {
-    return exl3_gemv_smem_bytes(warps_per_block) +
+    return exl3_gemv_smem_bytes(warps_per_block, core) +
            (size_t) warps_per_block * 16 * EXL3_GEMV_TILES_TMAX * sizeof(float);
 }
 
@@ -680,10 +685,10 @@ __device__ __forceinline__ void exl3_gemv_rotate_in
 // Dynamic shared memory: the single-matrix carve (per-warp B staging, plus the
 // split-K reduction slots) followed by the rotated input, size_k halves. Both
 // base carves are multiples of 8 bytes, which the half4 stores need.
-static inline size_t exl3_gemv_smem_bytes_fused(int warps_per_block, bool splitk, int size_k)
+static inline size_t exl3_gemv_smem_bytes_fused(int warps_per_block, bool splitk, int size_k, int core = EXL3_GEMV_CORE_LDS)
 {
-    size_t base = splitk ? exl3_gemv_smem_bytes_splitk(warps_per_block)
-                         : exl3_gemv_smem_bytes(warps_per_block);
+    size_t base = splitk ? exl3_gemv_smem_bytes_splitk(warps_per_block, core)
+                         : exl3_gemv_smem_bytes(warps_per_block, core);
     return base + (size_t) size_k * sizeof(half);
 }
 
@@ -780,43 +785,50 @@ __device__ __forceinline__ void exl3_gemv_had_out_128_f
 // wave-uniform (outside every lane predicate) so they cover all lanes' stores.
 
 template <bool c_fp32>
-__device__ __forceinline__ void exl3_gemv_fused_epilogue
+__device__ __forceinline__ void exl3_gemv_fused_epilogue_t
 (
-    const float accum,
+    const float* acc,            // tpb tile accumulators (lanes 0-15)
+    const int tpb,               // 1 or 2; tile_n0 is a multiple of tpb so all tpb tiles share seg = tile_n0 / 8
     void* Cb,                    // output base for this matrix (C, or c_list[mat])
     const int64_t row_off,       // j * size_n, or 0 for list outputs
     const int size_n,            // row stride of C (reduction only)
-    const int tile_n,
+    const int tile_n0,
     const int lane,
     const half* __restrict__ svh,
     const float scale,           // 1/sqrt(128) * routing weight
     int* seg_counter,            // this (slot, segment)'s arrival counter
-    int* red_counter,            // this segment's rotated-slot counter, or nullptr
-    const int red_target,        // packed slot count (read only with red_counter)
-    const int num_tokens
+    int* red_counter,            // this segment's (or (token, segment)'s) rotated-slot counter, or nullptr
+    const int red_target,        // packed slot count (in-place) or top_k (direct out_dst)
+    const int num_tokens,
+    void* out_dst = nullptr,     // optional separate reduction destination (bsz, out_ld), non-aliasing Cb
+    const int out_ld = 0,        // row stride of out_dst (<= size_n)
+    const int red_token = 0      // single token index to reduce when out_dst != nullptr
 )
 {
-    // 1. Store this tile, exactly as the unfused form does
+    // 1. Store all tpb tiles first, exactly as the unfused form does
     if (lane < 16)
     {
-        const int64_t out_idx = row_off + tile_n * 16 + lane;
-        if constexpr (c_fp32)
-            ((float*) Cb)[out_idx] = accum;
-        else
-            ((half*) Cb)[out_idx] = __float2half(accum);
+        for (int t = 0; t < tpb; ++t)
+        {
+            const int64_t out_idx = row_off + (tile_n0 + t) * 16 + lane;
+            if constexpr (c_fp32)
+                ((float*) Cb)[out_idx] = acc[t];
+            else
+                ((half*) Cb)[out_idx] = __float2half(acc[t]);
+        }
     }
 
-    // 2. Arrive at the segment
+    // 2. Arrive at the segment once for all tpb tiles
     __threadfence();
     int old = 0;
-    if (lane == 0) old = atomicAdd(seg_counter, 1);
+    if (lane == 0) old = atomicAdd(seg_counter, tpb);
     old = __shfl(old, 0, 32);
-    if (old != 7) return;
+    if (old != 8 - tpb) return;
 
-    // 3. Last of the 8 tiles: acquire, reset, rotate in place
+    // 3. Last arriving block of the 8-tile segment: acquire, reset, rotate in place
     __threadfence();
     if (lane == 0) *seg_counter = 0;
-    const int seg = tile_n / 8;
+    const int seg = tile_n0 / 8;
     const int64_t seg_off = row_off + (int64_t) seg * 128;
     if constexpr (c_fp32)
         exl3_gemv_had_out_128_f(((float*) Cb) + seg_off, svh + seg * 128, scale, lane);
@@ -825,7 +837,7 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue
 
     if (!red_counter) return;
 
-    // 4. Arrive at the segment's reduction
+    // 4. Arrive at the segment's (or (token, segment)'s) reduction
     __threadfence();
     if (lane == 0) old = atomicAdd(red_counter, 1);
     old = __shfl(old, 0, 32);
@@ -834,12 +846,53 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue
     // 5. Last rotated slot: acquire, reset, grouped weighted sum. Four columns
     //    per lane with the row loop outside, so a row's four loads are in
     //    flight together (this runs in the kernel's tail, where latency is
-    //    exposed); each column's chain is still kernel 3's exact order, and
-    //    the in-place write of row t follows every read of that column for t.
+    //    exposed); each column's chain is still kernel 3's exact order.
     __threadfence();
     if (lane == 0) *red_counter = 0;
-    const int stride = red_target / num_tokens;
     const int col0 = seg * 128 + lane;
+    if (out_dst)
+    {
+        // Per-token parallel reduction directly into separate out_dst (red_target == top_k)
+        const int stride = red_target;
+        if constexpr (c_fp32)
+        {
+            const float* C_ = ((const float*) Cb) + (int64_t) red_token * stride * size_n + col0;
+            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int jj = 0; jj < stride; ++jj)
+            {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) sum[c] += C_[c * 32];
+                C_ += size_n;
+            }
+            float* D_ = ((float*) out_dst) + (int64_t) red_token * out_ld;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+            {
+                const int col = col0 + c * 32;
+                if (col < out_ld) D_[col] = sum[c];
+            }
+        }
+        else
+        {
+            const half* C_ = ((const half*) Cb) + (int64_t) red_token * stride * size_n + col0;
+            half sum[4] = {};
+            for (int jj = 0; jj < stride; ++jj)
+            {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) sum[c] = __hadd(sum[c], C_[c * 32]);
+                C_ += size_n;
+            }
+            half* D_ = ((half*) out_dst) + (int64_t) red_token * out_ld;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+            {
+                const int col = col0 + c * 32;
+                if (col < out_ld) D_[col] = sum[c];
+            }
+        }
+        return;
+    }
+    const int stride = red_target / num_tokens;
     for (int t = 0; t < num_tokens; ++t)
     {
         if constexpr (c_fp32)
@@ -871,6 +924,30 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue
                 ((half*) Cb)[(int64_t) t * size_n + col0 + c * 32] = sum[c];
         }
     }
+}
+
+template <bool c_fp32>
+__device__ __forceinline__ void exl3_gemv_fused_epilogue
+(
+    const float accum,
+    void* Cb,                    // output base for this matrix (C, or c_list[mat])
+    const int64_t row_off,       // j * size_n, or 0 for list outputs
+    const int size_n,            // row stride of C (reduction only)
+    const int tile_n,
+    const int lane,
+    const half* __restrict__ svh,
+    const float scale,           // 1/sqrt(128) * routing weight
+    int* seg_counter,            // this (slot, segment)'s arrival counter
+    int* red_counter,            // this segment's rotated-slot counter, or nullptr
+    const int red_target,        // packed slot count (read only with red_counter)
+    const int num_tokens
+)
+{
+    exl3_gemv_fused_epilogue_t<c_fp32>
+    (
+        &accum, 1, Cb, row_off, size_n, tile_n, lane, svh, scale,
+        seg_counter, red_counter, red_target, num_tokens
+    );
 }
 
 // Above this many N-tiles the single-warp form is kept; below it, split-K
@@ -908,11 +985,17 @@ void exl3_gemv_dot_kernel_splitk
 
     extern __shared__ char shared_mem[];
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
-    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    half* my_sh_b = nullptr;
+    uint16_t* my_sh_b_quant = nullptr;
+    float* sh_red = (float*) shared_mem;
+    if (core == EXL3_GEMV_CORE_LDS)
+    {
+        half* sh_b_dq = (half*) shared_mem;
+        uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+        sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+        my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+        my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    }
 
     float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK>
     (

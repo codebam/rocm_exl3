@@ -35,10 +35,11 @@ import torch
 import triton
 import triton.language as tl
 
-from ...util.backend import ROCM
+from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES
 from ...util.tensor import g_tensor_cache
 from .smem import pick_config, shared_bytes, halving_ladder, NoFittingConfig
 from .triton_paged import combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32, _get_dummy_f32
+from .dsa_mqa import _qc_load_cols
 
 # Exact union-grouped QSA sparse prefill: groups G consecutive query rows so shared selected
 # blocks are loaded once from K/V cache into SRAM and masked per (query, block). 0 disables.
@@ -300,7 +301,8 @@ def _qsa_sparse_split_kernel(
     else:
         if split < num_splits:
             po_base = (pid * num_splits + split) * BLOCK_H * head_dim
-            tl.store(partial_o + po_base + rows[:, None] * head_dim + offs_d[None, :], acc)
+            tl.store(partial_o + po_base + rows[:, None] * head_dim + offs_d[None, :], acc,
+                     mask = valid_row[:, None])
             ml_base = (pid * num_splits + split) * BLOCK_H * 2
             tl.store(partial_ml + ml_base + rows * 2, m)
             tl.store(partial_ml + ml_base + rows * 2 + 1, l)
@@ -365,9 +367,11 @@ def qsa_sparse_attend_rows(
 
     # Triton JIT launches on the CURRENT device; with a model split across GPUs this
     # layer's device need not be current
+    split_warps, split_stages = ATTN_SPLIT_WARPS_STAGES
+    ns_ladder = tuple(range(split_stages, 0, -1))
     with torch.cuda.device(dev):
-        ladder = [(bn, ns) for ns in (2, 1) for bn in halving_ladder(BLOCK_N)]
-        pick_key = (H, kvh, hd, K_pad, paged, k_bits, v_bits, final, BLOCK_H, ladder[0])
+        ladder = [(bn, ns) for ns in ns_ladder for bn in halving_ladder(BLOCK_N)]
+        pick_key = (H, kvh, hd, K_pad, paged, k_bits, v_bits, final, BLOCK_H, split_warps, ladder[0])
         dummy_f = _get_dummy_f32(dev)
         block_n, num_stages = pick_config(
             dev, "qsa_sparse_split", pick_key, ladder,
@@ -379,7 +383,7 @@ def qsa_sparse_attend_rows(
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = cfg[0], PAGED = 1 if paged else 0,
                 QCK = k_bits, QCV = v_bits, FINAL = final,
-                num_warps = 4, num_stages = cfg[1],
+                num_warps = split_warps, num_stages = cfg[1],
             ),
         )
         per_split = -(-K_pad // splits)
@@ -393,7 +397,7 @@ def qsa_sparse_attend_rows(
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
                 QCK = k_bits, QCV = v_bits, FINAL = True,
-                num_warps = 4, num_stages = num_stages,
+                num_warps = split_warps, num_stages = num_stages,
             )
         else:
             partial_o = g_tensor_cache.get_scratch(dev, programs * splits * BLOCK_H * hd, torch.float, "qsa_part_o", R)
@@ -406,7 +410,7 @@ def qsa_sparse_attend_rows(
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
                 QCK = k_bits, QCV = v_bits, FINAL = False,
-                num_warps = 4, num_stages = num_stages,
+                num_warps = split_warps, num_stages = num_stages,
             )
             rows_sub, d_sub = combine_subtiles(BLOCK_H, hd)
             _paged_attn_decode_combine_kernel[(programs, (BLOCK_H // rows_sub) * (hd // d_sub))](
@@ -515,13 +519,16 @@ def _qsa_union_compact_kernel(
 @triton.jit(do_not_specialize = ["R", "pos0", "kv_rows", "max_u"])
 def _qsa_union_attn_kernel(
     q,              # (R, n_q_heads, head_dim) fp16
-    k_cache,        # (kv_rows, n_kv_heads, head_dim) fp16
-    v_cache,        # (kv_rows, n_kv_heads, head_dim) fp16
+    k_cache,        # (kv_rows, n_kv_heads, head_dim) fp16 or packed int32 (QCK > 0)
+    v_cache,        # (kv_rows, n_kv_heads, head_dim) fp16 or packed int32 (QCV > 0)
     union_phys,     # (n_groups, max_u) i32
     union_blks,     # (n_groups, max_u) i32
     union_masks,    # (n_groups, max_u) u8
     union_len,      # (n_groups,) i32
     o,              # (R, n_q_heads, head_dim) fp16
+    k_scales,       # (kv_rows, n_kv_heads * head_dim // 32) fp16 (QCK > 0)
+    v_scales,       # (kv_rows, n_kv_heads * head_dim // 32) fp16 (QCV > 0)
+    h32,            # (32, 32) fp16 H32 / sqrt(32) (QCK > 0 or QCV > 0)
     R,
     pos0,
     kv_rows,
@@ -535,12 +542,17 @@ def _qsa_union_attn_kernel(
     BM: tl.constexpr,
     BLOCK_BLKS: tl.constexpr,
     SPLIT_D: tl.constexpr,
+    QCK: tl.constexpr = 0,
+    QCV: tl.constexpr = 0,
 ):
     kv_head = tl.program_id(0)
     g = tl.program_id(1)
     GROUP_SIZE: tl.constexpr = n_q_heads // n_kv_heads
     BLOCK_N: tl.constexpr = BLOCK_BLKS * CR
     HD2: tl.constexpr = head_dim // 2
+    GPT: tl.constexpr = n_kv_heads * head_dim // 32
+    G_HEAD: tl.constexpr = head_dim // 32
+    G_HALF: tl.constexpr = HD2 // 32
     # Sorted union_blks: only the trailing blocks can hold any query's incomplete tail block
     TAIL_GUARD: tl.constexpr = (G + CR - 1) // CR + 1
 
@@ -560,11 +572,16 @@ def _qsa_union_attn_kernel(
         od1 = HD2 + od0
         q0 = tl.load(q_base + od0[None, :], mask = valid_m[:, None], other = 0.0)
         q1 = tl.load(q_base + od1[None, :], mask = valid_m[:, None], other = 0.0)
+        if QCK > 0:
+            q0 = _rot_h32(q0, h32, BM, HD2)
+            q1 = _rot_h32(q1, h32, BM, HD2)
         acc0 = tl.zeros((BM, HD2), tl.float32)
         acc1 = tl.zeros((BM, HD2), tl.float32)
     else:
         offs_d = tl.arange(0, head_dim)
         q_tile = tl.load(q_base + offs_d[None, :], mask = valid_m[:, None], other = 0.0)
+        if QCK > 0:
+            q_tile = _rot_h32(q_tile, h32, BM, head_dim)
         acc = tl.zeros((BM, head_dim), tl.float32)
 
     U = tl.load(union_len + g)
@@ -587,12 +604,21 @@ def _qsa_union_attn_kernel(
         kv_row_base = (ptok[:, None] * n_kv_heads + kv_head) * head_dim
 
         if SPLIT_D:
-            k0 = tl.trans(tl.load(k_cache + kv_row_base + od0[None, :], mask = kv_valid[:, None], other = 0.0))
-            scores = tl.dot(q0, k0)
-            k1 = tl.trans(tl.load(k_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0))
-            scores = tl.dot(q1, k1, scores) * qk_scale_log2e
+            if QCK > 0:
+                k0 = tl.trans(_qc_load_cols(k_cache, k_scales, ptok, kv_valid, kv_head * G_HEAD, GPT, QCK, G_HALF))
+                scores = tl.dot(q0, k0)
+                k1 = tl.trans(_qc_load_cols(k_cache, k_scales, ptok, kv_valid, kv_head * G_HEAD + G_HALF, GPT, QCK, G_HALF))
+                scores = tl.dot(q1, k1, scores) * qk_scale_log2e
+            else:
+                k0 = tl.trans(tl.load(k_cache + kv_row_base + od0[None, :], mask = kv_valid[:, None], other = 0.0))
+                scores = tl.dot(q0, k0)
+                k1 = tl.trans(tl.load(k_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0))
+                scores = tl.dot(q1, k1, scores) * qk_scale_log2e
         else:
-            k_tile = tl.trans(tl.load(k_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0))
+            if QCK > 0:
+                k_tile = tl.trans(_qc_load_cols(k_cache, k_scales, ptok, kv_valid, kv_head * G_HEAD, GPT, QCK, G_HEAD))
+            else:
+                k_tile = tl.trans(tl.load(k_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0))
             scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
 
         valid = valid_m[:, None] & kv_valid[None, :] & ((bmask[None, :] & q_bit[:, None]) != 0)
@@ -609,22 +635,39 @@ def _qsa_union_attn_kernel(
         ph = p.to(tl.float16)
 
         if SPLIT_D:
-            v0 = tl.load(v_cache + kv_row_base + od0[None, :], mask = kv_valid[:, None], other = 0.0)
-            acc0 = tl.dot(ph, v0, acc0 * alpha[:, None])
-            v1 = tl.load(v_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0)
-            acc1 = tl.dot(ph, v1, acc1 * alpha[:, None])
+            if QCV > 0:
+                v0 = _qc_load_cols(v_cache, v_scales, ptok, kv_valid, kv_head * G_HEAD, GPT, QCV, G_HALF)
+                acc0 = tl.dot(ph, v0, acc0 * alpha[:, None])
+                v1 = _qc_load_cols(v_cache, v_scales, ptok, kv_valid, kv_head * G_HEAD + G_HALF, GPT, QCV, G_HALF)
+                acc1 = tl.dot(ph, v1, acc1 * alpha[:, None])
+            else:
+                v0 = tl.load(v_cache + kv_row_base + od0[None, :], mask = kv_valid[:, None], other = 0.0)
+                acc0 = tl.dot(ph, v0, acc0 * alpha[:, None])
+                v1 = tl.load(v_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0)
+                acc1 = tl.dot(ph, v1, acc1 * alpha[:, None])
         else:
-            v_tile = tl.load(v_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0)
+            if QCV > 0:
+                v_tile = _qc_load_cols(v_cache, v_scales, ptok, kv_valid, kv_head * G_HEAD, GPT, QCV, G_HEAD)
+            else:
+                v_tile = tl.load(v_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0)
             acc = tl.dot(ph, v_tile, acc * alpha[:, None])
         m = m_new
 
     denom = tl.where(l == 0.0, 1.0, l)
     o_base = o + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
     if SPLIT_D:
-        tl.store(o_base + od0[None, :], (acc0 / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
-        tl.store(o_base + od1[None, :], (acc1 / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
+        o0 = (acc0 / denom[:, None]).to(tl.float16)
+        o1 = (acc1 / denom[:, None]).to(tl.float16)
+        if QCV > 0:
+            o0 = _rot_h32(o0, h32, BM, HD2)
+            o1 = _rot_h32(o1, h32, BM, HD2)
+        tl.store(o_base + od0[None, :], o0, mask = valid_m[:, None])
+        tl.store(o_base + od1[None, :], o1, mask = valid_m[:, None])
     else:
-        tl.store(o_base + offs_d[None, :], (acc / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
+        o_tile = (acc / denom[:, None]).to(tl.float16)
+        if QCV > 0:
+            o_tile = _rot_h32(o_tile, h32, BM, head_dim)
+        tl.store(o_base + offs_d[None, :], o_tile, mask = valid_m[:, None])
 
 
 def qsa_union_eligible(
@@ -658,8 +701,8 @@ def qsa_union_eligible(
 
 def qsa_sparse_attend_union(
     q: torch.Tensor,               # (R, n_q_heads, head_dim) fp16 contiguous
-    k: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 contiguous
-    v: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 contiguous
+    k: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 or packed int32 (qc)
+    v: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 or packed int32 (qc)
     pool_idx: torch.Tensor,        # (R, KP_pool) i32 contiguous, -1 padded
     pos0: int,
     k_sel: int,                    # block_topk
@@ -668,11 +711,24 @@ def qsa_sparse_attend_union(
     block_table: torch.Tensor | None = None,   # (num_pages,) i32 contiguous (PAGED=1) or None
     page_size: int = 0,
     out: torch.Tensor | None = None,
+    qc: tuple | None = None,       # (k_scales, v_scales, k_bits, v_bits) for packed quantized K/V
+    n_kv_heads: int | None = None, # required with qc
 ) -> torch.Tensor:
     """Exact union-grouped QSA sparse attention for one sequence of R consecutive query rows."""
     R, H, hd = q.shape
-    kvh = k.shape[1]
     dev = q.device
+    if qc is not None:
+        k_scales, v_scales, k_bits, v_bits = qc
+        assert n_kv_heads is not None and block_table is not None, \
+            "qsa_sparse_attend_union: packed K/V requires n_kv_heads and a block table"
+        kvh = n_kv_heads
+        h32 = _get_h32(dev)
+        kv_rows = k.shape[0] * k.shape[1]
+    else:
+        k_scales, v_scales, k_bits, v_bits = q, q, 0, 0
+        kvh = k.shape[1]
+        h32 = q
+        kv_rows = k.shape[0]
     kp_pool = pool_idx.shape[1]
     group_size = H // kvh
     BM = 64
@@ -694,7 +750,10 @@ def qsa_sparse_attend_union(
 
     split_d = hd >= 256
     if ROCM:
-        bn_cands = [(64, 4, 1), (32, 4, 1)]
+        if k_bits or v_bits:
+            bn_cands = [(64, 8, 1), (32, 8, 1), (32, 4, 1)]
+        else:
+            bn_cands = [(64, 4, 1), (32, 4, 1)]
     elif split_d:
         bn_cands = [(128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2), (32, 4, 1)]
     else:
@@ -714,24 +773,25 @@ def qsa_sparse_attend_union(
             CR = cr, page_size = ps, PAGED = 1 if paged else 0, BC = 256,
             num_warps = 4,
         )
-        kv_rows = k.shape[0]
-        pick_key = (H, kvh, hd, cr, G, BM, split_d)
+        pick_key = (H, kvh, hd, cr, G, BM, split_d, k_bits, v_bits)
         block_blks, nw, ns = pick_config(
             dev, "qsa_union_attn", pick_key, cands,
             lambda c: shared_bytes(
                 _qsa_union_attn_kernel,
                 (q, k, v, union_phys, union_blks, union_masks, union_len, o,
-                 R, pos0, kv_rows, max_u),
+                 k_scales, v_scales, h32, R, pos0, kv_rows, max_u),
                 n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
                 scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = c[0], SPLIT_D = split_d,
+                QCK = k_bits, QCV = v_bits,
                 num_warps = c[1], num_stages = c[2],
             ),
         )
         _qsa_union_attn_kernel[(kvh, n_groups)](
             q, k, v, union_phys, union_blks, union_masks, union_len, o,
-            R, pos0, kv_rows, max_u,
+            k_scales, v_scales, h32, R, pos0, kv_rows, max_u,
             n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
             scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = block_blks, SPLIT_D = split_d,
+            QCK = k_bits, QCV = v_bits,
             num_warps = nw, num_stages = ns,
         )
     return o

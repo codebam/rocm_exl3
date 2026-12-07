@@ -889,6 +889,10 @@ void routing_gemm_f32_kernel
 }
 
 
+#if defined(USE_ROCM)
+    #include "rocm/routing_fused_rdna.cuh"
+#endif
+
 // fp32 router projection for any row count (see the kernels above): hidden (R, k) or (k) half,
 // gate_t (E, k) half, scores (R, E) or (E) float
 static void routing_proj_f32
@@ -914,6 +918,9 @@ static void routing_proj_f32
     TORCH_CHECK(!(k & 1) && !(((uintptr_t) hidden.data_ptr() | (uintptr_t) gate_t.data_ptr()) & 3),
                 "routing_proj_f32: hidden dim must be even and the operands 4-byte aligned");
     if (R == 0) return;
+#if defined(USE_ROCM)
+    if (routing_gemv_rdna_f32_try(hidden, gate_t, scores, stream)) return;
+#endif
     if (R == 1)
     {
         routing_gemv_f32_kernel<<<CEIL_DIVIDE(E, RGEMV_WARPS), RGEMV_WARPS * 32, 0, stream>>>
@@ -1042,10 +1049,6 @@ topk_weights: float16, shape (bsz, k)
 routed_scaling_factor: float32
 act_fn: score activation, ROUTING_ACT_SIGMOID (DS3/dots) or ROUTING_ACT_SQRTSP (DSv4)
 */
-
-#if defined(USE_ROCM)
-    #include "rocm/routing_fused_rdna.cuh"
-#endif
 
 void routing_ds3_nogroup
 (
@@ -1614,6 +1617,10 @@ void routing_std
         // selects on its full precision (the fp16 rounding of the logits is coarser than the
         // margin between the K-th and the next expert on a share of the rows)
         TORCH_CHECK(gate_t.has_value(), "routing_std: float32 logits need the transposed gate");
+#if defined(USE_ROCM)
+        if (routing_std_fused_f32_try(hidden, gate_t, scores, topk_indices, topk_weights, per_expert_scale, bias, stream))
+            return;
+#endif
         routing_proj_f32(hidden, gate_t.value(), scores, stream);
         routing_std_topk_kernel<float><<<bsz, num_threads, shmem, stream>>>
         (

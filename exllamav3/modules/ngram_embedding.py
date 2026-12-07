@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 from typing_extensions import override
 import torch
 from ..model.config import Config
@@ -90,6 +91,9 @@ class NGramEmbedding(Module):
         self.layer_multipliers = None
         self.codebook = None
         self._disjoint_heads = False
+        self._advise_uids = None
+        self._advise_inv = None
+        self._advise_heads = None
 
         self.caps.update({"prefer_cpu": True})
 
@@ -217,6 +221,9 @@ class NGramEmbedding(Module):
         self.head_vocab_sizes = None
         self.layer_multipliers = None
         self.codebook = None
+        self._advise_uids = None
+        self._advise_inv = None
+        self._advise_heads = None
 
     @override
     def get_tensors(self):
@@ -397,11 +404,52 @@ class NGramEmbedding(Module):
             self.table.prefetch(history, n * self.num_heads, self._resolve)
 
     def prefetch_decode(self, history: torch.Tensor):
-        """Lightweight C++ async decode prefetch for disk-streamed tables (single token)."""
+        """Lightweight C++ async decode prefetch for disk-streamed tables (decode & MTP verify)."""
         if self.table is None or not self.table.on_disk or history.dim() != 2:
             return
-        if history.shape[0] == 1 and history.shape[1] - self.context_len == 1:
-            self.table.prefetch_decode(history, self.num_heads, self._resolve)
+        n = history.shape[0] * (history.shape[1] - self.context_len)
+        if 0 < n <= 64:
+            # Avoid RowTable's >= 4 warm-streak cutoff permanently suppressing async prefetch
+            # across cold disk misses during decode / MTP verification.
+            self.table._decode_warm_streak = 0
+            self.table.prefetch_decode(history, n * self.num_heads, self._resolve)
+
+    def advise(self, history: torch.Tensor):
+        """Issue non-blocking OS page-cache readahead hints (POSIX_FADV_WILLNEED) for disk-streamed
+        n-gram rows ahead of the next forward without mutating RowTable.hinted."""
+        tbl = self.table
+        if tbl is None or not tbl.on_disk or history.dim() != 2 or not hasattr(os, "posix_fadvise"):
+            return
+        seq_len = history.shape[1] - self.context_len
+        if seq_len <= 0:
+            return
+        n = history.shape[0] * seq_len * self.num_heads
+        if self._advise_uids is None or self._advise_uids.numel() < n:
+            cap = max(n, self.num_heads * 4)
+            self._advise_uids = torch.empty(cap, dtype = torch.int64)
+            self._advise_inv = torch.empty(cap, dtype = torch.int64)
+            self._advise_heads = torch.empty(cap, dtype = torch.int32)
+        h_cpu = history if (history.device.type == "cpu" and history.dtype == torch.int64 and history.is_contiguous()) \
+            else history.to("cpu", torch.int64).contiguous()
+        U = ext.ngram_hash_cpu(
+            h_cpu, seq_len,
+            self.layer_multipliers, self.head_offsets, self.head_vocab_sizes,
+            self.heads_per_ngram, self.boundary_id,
+            self._advise_uids, self._advise_inv, self._advise_heads,
+        )
+        rows_per_shard = tbl.rows_per_shard
+        num_rows = tbl.num_rows
+        stores = tbl.stores
+        for uid in self._advise_uids[:U].tolist():
+            if 0 <= uid < num_rows:
+                s, local = divmod(uid, rows_per_shard)
+                st = stores[s]
+                os.posix_fadvise(
+                    st._ensure_open(),
+                    st.abs_offset + local * st.row_bytes,
+                    st.row_bytes,
+                    os.POSIX_FADV_WILLNEED,
+                )
 
     @override
     def forward(
@@ -419,7 +467,8 @@ class NGramEmbedding(Module):
             else x.to("cpu", torch.int64).contiguous()
         bsz = ids.shape[0]
         H = self.num_heads
-        out = self.table.lookup(ids, bsz * out_len * H, self._resolve, self._decode, self.device)
+        synced = bool(params.get("pinned_staging")) and not getattr(self.config, "layer_map", None)
+        out = self.table.lookup(ids, bsz * out_len * H, self._resolve, self._decode, self.device, synced = synced)
         target_dtype = out_dtype or self.out_dtype or torch.half
         out = out.view(bsz, out_len, H * self.head_dim)
         return out if out.dtype == target_dtype else out.to(target_dtype)

@@ -116,19 +116,22 @@
 #include "exl3_gemv_kernel_rdna.cuh"
 #include "exl3_gemv_multirow_rdna.cuh"
 
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 
 // -----------------------------------------------------------------------------
 // Kill switch: EXL3_MGEMV = 0 sends every call back to the cooperative
-// exl3_mgemm. Re-read on every call so a single process can switch between
-// the two paths.
+// exl3_mgemm. Cached once per process.
 // -----------------------------------------------------------------------------
 static bool exl3_mgemv_enabled()
 {
-    const char* env = std::getenv("EXL3_MGEMV");
-    if (!env) return true;
-    return atoi(env) != 0;
+    static const bool on = []
+    {
+        const char* env = std::getenv("EXL3_MGEMV");
+        return !env || atoi(env) != 0;
+    }();
+    return on;
 }
 
 // -----------------------------------------------------------------------------
@@ -146,27 +149,29 @@ static bool exl3_mgemv_enabled()
 static Exl3MgemvParams* exl3_mgemv_param_block(int device, bool allow_alloc)
 {
     static std::mutex mtx;
-    static Exl3MgemvParams* blocks[64] = {};
+    static std::atomic<Exl3MgemvParams*> blocks[64] = {};
     if (device < 0 || device >= 64) return nullptr;
+    if (Exl3MgemvParams* cached = blocks[device].load(std::memory_order_acquire))
+        return cached;
+    if (!allow_alloc) return nullptr;
     std::lock_guard<std::mutex> lock(mtx);
-    if (!blocks[device] && allow_alloc)
+    if (Exl3MgemvParams* cached = blocks[device].load(std::memory_order_relaxed))
+        return cached;
+    void* p = nullptr;
+    if (cudaMalloc(&p, sizeof(Exl3MgemvParams)) != cudaSuccess)
     {
-        void* p = nullptr;
-        if (cudaMalloc(&p, sizeof(Exl3MgemvParams)) != cudaSuccess)
-        {
-            (void) cudaGetLastError();
-            return nullptr;
-        }
-        // The arrival counters must start at zero; they self-reset after that
-        if (cudaMemset(p, 0, sizeof(Exl3MgemvParams)) != cudaSuccess)
-        {
-            (void) cudaGetLastError();
-            cudaFree(p);
-            return nullptr;
-        }
-        blocks[device] = (Exl3MgemvParams*) p;
+        (void) cudaGetLastError();
+        return nullptr;
     }
-    return blocks[device];
+    // The arrival counters must start at zero; they self-reset after that
+    if (cudaMemset(p, 0, sizeof(Exl3MgemvParams)) != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+        cudaFree(p);
+        return nullptr;
+    }
+    blocks[device].store((Exl3MgemvParams*) p, std::memory_order_release);
+    return (Exl3MgemvParams*) p;
 }
 
 // Slot resolution (exl3_mgemv_mat_index / exl3_mgemv_packed_count) lives in
@@ -177,6 +182,65 @@ static Exl3MgemvParams* exl3_mgemv_param_block(int device, bool allow_alloc)
 // =============================================================================
 // Resolves the per-matrix inputs from the launch arguments. Shared by both dot
 // kernels; entered by the tile's warp.
+template <bool c_fp32>
+__device__ __forceinline__ void exl3_mgemv_store_or_fuse_t
+(
+    const float* acc,
+    const int tpb,
+    const bool fuse_out,
+    void* __restrict__ C,
+    void* const* __restrict__ c_list,
+    const uintptr_t* __restrict__ svh_list,
+    const half* __restrict__ weights,
+    const int64_t* __restrict__ indices,
+    Exl3MgemvParams* __restrict__ pb,
+    const int size_n,
+    const int bszm,
+    const int min_index,
+    const int max_index,
+    const int num_tokens,
+    const int j,
+    const int mat_index,
+    const int orig_pos,
+    const int tile_n0,
+    const int lane
+)
+{
+    void* Cb = c_list ? c_list[mat_index] : C;
+    const int64_t row_off = c_list ? 0 : (int64_t) j * size_n;
+
+    if (!fuse_out)
+    {
+        if (lane < 16)
+        {
+            for (int t = 0; t < tpb; ++t)
+            {
+                const int64_t out_idx = row_off + (tile_n0 + t) * 16 + lane;
+                if constexpr (c_fp32)
+                    ((float*) Cb)[out_idx] = acc[t];
+                else
+                    ((half*) Cb)[out_idx] = __float2half(acc[t]);
+            }
+        }
+        return;
+    }
+
+    float scale = 0.088388347648f;  // 1/sqrt(128)
+    if (weights) scale *= __half2float(weights[orig_pos]);
+    const int n_segs = size_n / 128;
+    int* seg_counter = pb->seg_counters + j * n_segs + tile_n0 / 8;
+    int* red_counter = weights ? pb->red_counters + tile_n0 / 8 : nullptr;
+    const int red_target = weights
+        ? exl3_mgemv_packed_count(indices, bszm, min_index, max_index) : 0;
+
+    exl3_gemv_fused_epilogue_t<c_fp32>
+    (
+        acc, tpb, Cb, row_off, size_n, tile_n0, lane,
+        (const half*) svh_list[mat_index], scale,
+        seg_counter, red_counter, red_target, num_tokens
+    );
+}
+
 template <bool c_fp32>
 __device__ __forceinline__ void exl3_mgemv_store_or_fuse
 (
@@ -200,35 +264,11 @@ __device__ __forceinline__ void exl3_mgemv_store_or_fuse
     const int lane
 )
 {
-    void* Cb = c_list ? c_list[mat_index] : C;
-    const int64_t row_off = c_list ? 0 : (int64_t) j * size_n;
-
-    if (!fuse_out)
-    {
-        if (lane < 16)
-        {
-            const int64_t out_idx = row_off + tile_n * 16 + lane;
-            if constexpr (c_fp32)
-                ((float*) Cb)[out_idx] = accum;
-            else
-                ((half*) Cb)[out_idx] = __float2half(accum);
-        }
-        return;
-    }
-
-    float scale = 0.088388347648f;  // 1/sqrt(128)
-    if (weights) scale *= __half2float(weights[orig_pos]);
-    const int n_segs = size_n / 128;
-    int* seg_counter = pb->seg_counters + j * n_segs + tile_n / 8;
-    int* red_counter = weights ? pb->red_counters + tile_n / 8 : nullptr;
-    const int red_target = weights
-        ? exl3_mgemv_packed_count(indices, bszm, min_index, max_index) : 0;
-
-    exl3_gemv_fused_epilogue<c_fp32>
+    exl3_mgemv_store_or_fuse_t<c_fp32>
     (
-        accum, Cb, row_off, size_n, tile_n, lane,
-        (const half*) svh_list[mat_index], scale,
-        seg_counter, red_counter, red_target, num_tokens
+        &accum, 1, fuse_out, C, c_list, svh_list, weights, indices, pb,
+        size_n, bszm, min_index, max_index, num_tokens,
+        j, mat_index, orig_pos, tile_n, lane
     );
 }
 
@@ -290,11 +330,17 @@ void exl3_mgemv_dot_kernel
     // Dynamic shared memory -- the single-matrix carve, then the rotated input
     extern __shared__ char shared_mem[];
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
-    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    half* sh_a = (half*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    half* my_sh_b = nullptr;
+    uint16_t* my_sh_b_quant = nullptr;
+    half* sh_a = (half*) shared_mem;
+    if (core == EXL3_GEMV_CORE_LDS)
+    {
+        half* sh_b_dq = (half*) shared_mem;
+        uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+        sh_a = (half*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+        my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+        my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    }
 
     // Prologue: rotate this expert's input into LDS
     {
@@ -389,12 +435,18 @@ void exl3_mgemv_dot_kernel_splitk
 
     extern __shared__ char shared_mem[];
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
-    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+    half* my_sh_b = nullptr;
+    uint16_t* my_sh_b_quant = nullptr;
+    float* sh_red = (float*) shared_mem;
+    if (core == EXL3_GEMV_CORE_LDS)
+    {
+        half* sh_b_dq = (half*) shared_mem;
+        uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+        sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+        my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+        my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    }
     half* sh_a = (half*) (sh_red + WARPS_PER_BLOCK * 16 * EXL3_GEMV_TILES_TMAX);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
 
     // Prologue: rotate this expert's input into LDS
     {
@@ -419,13 +471,12 @@ void exl3_mgemv_dot_kernel_splitk
     );
 
     if (warp_id == 0)
-        for (int t = 0; t < tpb; ++t)
-            exl3_mgemv_store_or_fuse<c_fp32>
-            (
-                accum[t], fuse_out, C, c_list, svh_list, weights, indices, pb,
-                size_n, bszm, min_index, max_index, num_tokens,
-                j, mat_index, orig_pos, tile_n + t, lane
-            );
+        exl3_mgemv_store_or_fuse_t<c_fp32>
+        (
+            accum, tpb, fuse_out, C, c_list, svh_list, weights, indices, pb,
+            size_n, bszm, min_index, max_index, num_tokens,
+            j, mat_index, orig_pos, tile_n, lane
+        );
 }
 
 // =============================================================================
@@ -660,7 +711,7 @@ bool exl3_mgemv_try_launch
 
         dim3 grid(splitk ? n_tiles / tpb : CEIL_DIVIDE(n_tiles, warps), bszm);
         dim3 block(warps * 32);
-        size_t smem = exl3_gemv_smem_bytes_fused(warps, splitk, size_k);
+        size_t smem = exl3_gemv_smem_bytes_fused(warps, splitk, size_k, lds_core);
 
         #define LAUNCH_MGEMV_FP(bits_val, codebook, warps_val, kernel_name, EXTRA_ARGS) \
             if (c_fp32) { \

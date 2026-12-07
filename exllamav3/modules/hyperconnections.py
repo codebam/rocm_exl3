@@ -6,10 +6,14 @@ from .module import Module
 from .rmsnorm import RMSNorm
 from ..model.config import Config
 from ..ext import exllamav3_ext as ext
-from ..util.backend import HC_FOLD, HC_FOLD_MAX_R, ROCM
+from ..util.backend import HC_FOLD, HC_FOLD_MAX_R
 from ..util.tensor import g_tensor_cache
 from ..util.device_copy import to_device
 from .attention_fn.smem import NoFittingConfig
+try:
+    from .gated_residual_triton import gr_mix_triton
+except ImportError:
+    gr_mix_triton = None
 import os
 import math
 
@@ -456,7 +460,7 @@ class GatedResidual(Module):
     """
 
     FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
-    DECODE_FOLD_MAX_R = 2       # decode row counts where folding hc_apply into gr_mix beats the separate launch
+    DECODE_FOLD_MAX_R = 8       # decode/MTP row counts where folding hc_apply into gr_mix beats the separate launch
 
     def __init__(
         self,
@@ -482,7 +486,8 @@ class GatedResidual(Module):
         self.upx_h = None           # (hc_mult, hidden / 4, rank, 4) half (fused-kernel layout)
         self.inject_h = None        # (hc_mult, hc_mult * hidden) half (site form)
         self.proj_h = None          # cat(down, inject) half, zero-padded to a multiple of 64
-                                    # rows for the tiled path (other paths use [:proj_m])
+                                    # rows for the tiled path (other paths use proj_active_h)
+        self.proj_active_h = None   # cached view proj_h[: proj_m]
         self.proj_m = 0             # rows of proj_h in use: rank (+ hc_mult in the site form)
         self.rank = 0
         self.tiled = False          # prefill mixes take the tiled deterministic kernel
@@ -558,6 +563,7 @@ class GatedResidual(Module):
             self.proj_h[self.rank : M].copy_(inject)
             self.inject_h = self.proj_h[self.rank : M]
         self.down_h = self.proj_h[: self.rank]
+        self.proj_active_h = self.proj_h[: self.proj_m]
         # Tiled kernel constraints (hc_mix_tiled.cu): H = 4, D a multiple of 128, rank of 64,
         # at most 512 padded proj rows. Its int8 tensor-core path takes the projection tables
         # pre-quantized per row (14-bit fixed point split into two int8 slices, det_quant_weight)
@@ -582,7 +588,7 @@ class GatedResidual(Module):
     def unload(self):
         super().unload()
         self.norm_w_raw = self.norm_w = self.w_h = None
-        self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = None
+        self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = self.proj_active_h = None
         self._ws_cache = self._xw_cache = None
 
     @override
@@ -685,7 +691,7 @@ class GatedResidual(Module):
     def _use_fast_mix(self, params: dict | None) -> bool:
         """Non-TP prefill fast path (fp16 Tensor-Core Triton kernels); TP keeps the deterministic
         int8 gr_mix_tiled path so replicated routing stays bit-identical across GPUs."""
-        return _gr_mix_fast_enable and self.tiled and (params is None or "backend" not in params)
+        return _gr_mix_fast_enable and gr_mix_triton is not None and self.tiled and (params is None or "backend" not in params)
 
     def _mix(self, streams: torch.Tensor, cached: bool = True, params: dict | None = None):
         """streams (b, s, H, D) fp32 -> (post (R, H) fp32 or None, mixed (R, D) half).
@@ -703,7 +709,6 @@ class GatedResidual(Module):
 
         pend = params.get("hc_pending") if params is not None else None
         if R > self.FUSED_MAX_R and self._use_fast_mix(params):
-            from .gated_residual_triton import gr_mix_triton
             y_prev = post_prev = None
             can_fold = (
                 pend is not None and pend[3] is None
@@ -738,7 +743,7 @@ class GatedResidual(Module):
             y_prev = post_prev = None
             if pend is not None:
                 can_fold = (
-                    not ROCM and _gr_mix_fast_enable
+                    _gr_mix_fast_enable
                     and R <= self.DECODE_FOLD_MAX_R
                     and self.rank > 0 and self.rank % 2 == 0
                     and xw is None and pend[3] is None
@@ -775,7 +780,7 @@ class GatedResidual(Module):
                 dots = torch.empty((R, M, H), dtype = torch.float, device = dev)
                 post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
                 mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
-            ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
+            ext.gr_mix(s3, xw, self.proj_active_h, self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
                        y_prev, post_prev)
         else:
             if pend is not None:
@@ -805,7 +810,7 @@ class GatedResidual(Module):
                 normed = torch.empty((R * H, Dh), dtype = torch.half, device = dev)
                 ext.rms_norm(s3.view(R * H, Dh), self.w_h, normed,
                              self.rms_eps, 0.0, 1.0, False, False, H)
-                dm = torch.matmul(normed.view(R, H * Dh), self.proj_h[: self.proj_m].t())  # (R, rank [+ H])
+                dm = torch.matmul(normed.view(R, H * Dh), self.proj_active_h.t())  # (R, rank [+ H])
                 t = F.silu(dm[:, : self.rank] / H)
                 if self.use_combine:
                     post.copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
@@ -849,7 +854,7 @@ class GatedResidual(Module):
             y2 = y2.half()
         x3 = x.view(R, self.hc_mult, self.hidden_size)
         nxt = self.next_site
-        # Non-TP prefill (Triton) and non-TP CUDA decode (R <= DECODE_FOLD_MAX_R): defer the
+        # Non-TP prefill (Triton) and non-TP decode (R <= DECODE_FOLD_MAX_R): defer the
         # residual update into the next linked GatedResidual site's mix so hc_apply is fused
         # (no separate launch or xw copy). Any non-GatedResidual reader, device boundary, or MTP
         # state tap flushes params["hc_pending"] via hc_flush().
@@ -859,18 +864,23 @@ class GatedResidual(Module):
             and nxt._use_fast_mix(params)
         )
         can_defer_decode = (
-            not ROCM and _gr_mix_fast_enable
+            _gr_mix_fast_enable
             and R <= self.DECODE_FOLD_MAX_R
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
             and nxt.rank > 0 and nxt.rank % 2 == 0
             and "backend" not in params
         )
+        if not y2.is_contiguous():
+            y2 = y2.contiguous()
+        p2 = post.reshape(R, self.hc_mult)
+        if not p2.is_contiguous():
+            p2 = p2.contiguous()
         if (
             (can_defer_prefill or can_defer_decode)
             and not params.get("export_state_layers")
             and x.is_contiguous() and x.dtype == torch.float
         ):
-            params["hc_pending"] = (x, y2.contiguous(), post.reshape(R, self.hc_mult).contiguous(), None)
+            params["hc_pending"] = (x, y2, p2, None)
             return x
         # Decode-class rows: also emit the successor's weighted stream copy for its fused mix
         # (the prefill path applies the weight itself). Same static bucket for every site on
@@ -886,8 +896,8 @@ class GatedResidual(Module):
                 self._xw_cache = (xw_key, xw)
         ext.hc_apply(
             x3,
-            y2.contiguous(),
-            post.reshape(R, self.hc_mult).contiguous(),
+            y2,
+            p2,
             None,
             nxt.w_h if xw is not None else None,
             xw,
@@ -919,7 +929,7 @@ class GatedResidual(Module):
         _, mixed = self._mix(x, cached = "capture" not in params and "quant_preserve" not in params, params = params)
         mixed = mixed.view(b, s, self.hidden_size)
         dt = out_dtype or self.out_dtype
-        return mixed if dt is None else mixed.to(dt)
+        return mixed if dt is None or mixed.dtype == dt else mixed.to(dt)
 
     def tp_export(self, plan, producer):
         # Streams are replicated across TP workers (like the residual), so plain replication

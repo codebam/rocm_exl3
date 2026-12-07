@@ -20,11 +20,15 @@ from .utils import autotune
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @autotune(
-    configs=[
+    configs=lambda dev: [
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
-    ],
+    ] + ([
+        # 64 KB smem / LDS devices (RDNA3 / Turing): num_stages=1 increases occupancy
+        triton.Config({}, num_warps=num_warps, num_stages=1)
+        for num_warps in [4, 8]
+    ] if not dev.shared_mem('ada') else []),
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
     **autotune_cache_kwargs,
 )

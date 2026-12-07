@@ -988,7 +988,7 @@ class Job:
 
         # Decode and buffer output
         id_to_piece = self.generator.tokenizer.get_id_to_piece_list(self.decode_special_tokens)
-        new_text = id_to_piece[next_token.item()]
+        new_text = id_to_piece[next_token_i]
 
         if self.new_tokens == 0:
             unhealed = id_to_piece[self.prefix_token[0].item()]
@@ -1006,7 +1006,7 @@ class Job:
             # (a head's output can be wider than the generator's padded vocabulary)
             self.held_logits.append(logits[:1, :, :self.generator.padded_vocab_size])
 
-        token = next_token.item()
+        token = next_token_i
 
         # End on stop tokens
         if token in self.stop_tokens:

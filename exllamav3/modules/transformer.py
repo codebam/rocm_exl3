@@ -175,7 +175,7 @@ class TransformerBlock(Module):
                     # Normalize from the collapse's own precision (fp32 on the carry path, see
                     # HyperConnection.mix_norm) rather than a half copy of it
                     y = self.attn_norm.forward(y, params, out_dtype = torch.half)
-                elif not isinstance(y, tuple):
+                elif not isinstance(y, tuple) and y.dtype != torch.half:
                     # (a tuple: one normed input per role, see AttnResidual.mix_norm)
                     y = y.half()
             elif fuse_in:
@@ -214,7 +214,7 @@ class TransformerBlock(Module):
                     # Normalize from the collapse's own precision (fp32 on the carry path, see
                     # HyperConnection.mix_norm) rather than a half copy of it
                     y = self.mlp_norm.forward(y, params, out_dtype = torch.half)
-                else:
+                elif y.dtype != torch.half:
                     y = y.half()
             else:
                 params["residual"] = x

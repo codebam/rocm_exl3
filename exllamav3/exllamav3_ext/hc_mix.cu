@@ -512,7 +512,7 @@ void gr_finalize_kernel
 //     (1 warp per stream h -> ~36 regs vs 144+ before), issuing its first 5 x 16-byte cs loads
 //     of upt BEFORE computing rmr_s / t_s in shared memory to hide the head latency behind HBM,
 //     with float4 dots loads and float2 t_s loads (no bank conflicts).
-//   - Optional folded hc_apply (FOLD_APPLY, R <= 2): gr_dots reads pre-update streams + (y_prev,
+//   - Optional folded hc_apply (FOLD_APPLY, R <= GR_DECODE_MAX_R): gr_dots reads pre-update streams + (y_prev,
 //     post_prev) read-only in registers (zero race), and gr_finalize's unique quad owner (lane 0
 //     of warp h) writes the updated stream back in place, eliminating the separate hc_apply launch
 //     and the weighted-copy xw buffer.
@@ -560,8 +560,8 @@ void gr_dots_decode_kernel
 
     if (bid < M * H)
     {
-        const int j = bid / H;
-        const int h = bid - j * H;
+        const int h = bid / M;
+        const int j = bid - h * M;
         const int4* f8 = (const int4*) (fn + ((size_t) j * H + h) * D);
         const int4* w8 = (const int4*) (wn + (size_t) h * D);
         const float* dsrc = WEIGHTED ? wstreams : streams;
@@ -667,10 +667,7 @@ void gr_dots_decode_kernel
             {
                 if (q >= R) continue;
             }
-            float a = acc[q];
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                a += __shfl_down_sync(0xffffffffu, a, off);
+            float a = hc_warp_sum_lane0(acc[q]);
             if (lane == 0) red[warp][q] = a;
         }
         __syncthreads();
@@ -709,9 +706,7 @@ void gr_dots_decode_kernel
                 }
                 a = fmaf(s.x, s.x, fmaf(s.y, s.y, fmaf(s.z, s.z, fmaf(s.w, s.w, a))));
             }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                a += __shfl_down_sync(0xffffffffu, a, off);
+            a = hc_warp_sum_lane0(a);
             if (lane == 0) red[warp][0] = a;
             __syncthreads();
             if (tid == 0)
@@ -847,15 +842,10 @@ void gr_finalize_decode_kernel
             if (q >= R) continue;
         }
         const int r = (RB == 1) ? 0 : q;
-        float gx = g[q].x, gy = g[q].y, gz = g[q].z, gw = g[q].w;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-        {
-            gx += __shfl_down_sync(0xffffffffu, gx, off);
-            gy += __shfl_down_sync(0xffffffffu, gy, off);
-            gz += __shfl_down_sync(0xffffffffu, gz, off);
-            gw += __shfl_down_sync(0xffffffffu, gw, off);
-        }
+        float gx = hc_warp_sum_lane0(g[q].x);
+        float gy = hc_warp_sum_lane0(g[q].y);
+        float gz = hc_warp_sum_lane0(g[q].z);
+        float gw = hc_warp_sum_lane0(g[q].w);
         if (lane == 0)
         {
             float4* s4 = (float4*) (streams + ((size_t) r * H + h) * D);
@@ -1474,6 +1464,22 @@ void hc_apply
 
 #if defined(USE_ROCM)
     #include "rocm/gr_dots_rdna.cuh"
+
+static bool gr_device_is_wave32(int device)
+{
+    static int cached[64] = {};
+    if (device >= 0 && device < 64 && cached[device])
+        return cached[device] == 32;
+    int ws = 0;
+    if (hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, device) != hipSuccess)
+    {
+        (void) hipGetLastError();
+        ws = 64;
+    }
+    if (device >= 0 && device < 64 && ws > 0)
+        cached[device] = ws;
+    return ws == 32;
+}
 #endif
 
 void gr_mix
@@ -1544,16 +1550,16 @@ void gr_mix
 
     const size_t smem_dec = (size_t) (R * LR + R * 4) * sizeof(float);
 #if defined(USE_ROCM)
-    // RDNA: rows dots (rocm/gr_dots_rdna.cuh) and the generic finalize below
-    const bool fast = false;
-    (void) smem_dec;
+    // Wave32 (RDNA, e.g. gfx1100) runs the fast streaming decode pair; wave64 (CDNA) keeps the fallback
+    const bool fast = gr_device_is_wave32(streams.get_device())
+        && R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 47 * 1024;
 #else
-    const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
+    const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 47 * 1024;
 #endif
-    const bool fold_fast = fast && yp_p != nullptr && R <= 2;
+    const bool fold_fast = fast && yp_p != nullptr && R <= GR_DECODE_MAX_R;
     if (yp_p != nullptr && !fold_fast)
     {
-        // Flush deferred apply on paths that don't fuse it (ROCm, R > 2, LR == 0, odd LR, >48 KB smem)
+        // Flush deferred apply on paths that don't fuse it (wave64, R > GR_DECODE_MAX_R, LR == 0, odd LR, >47 KB smem)
         hc_apply(streams, y_prev.value(), post_prev.value(), c10::nullopt, c10::nullopt, c10::nullopt);
         yp_p = nullptr;
         pp_p = nullptr;
@@ -1582,8 +1588,10 @@ void gr_mix
                 else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, false, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
                     (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
 
-            if (R == 1) { if (yp_half) { LAUNCH_FOLD(1, half) } else { LAUNCH_FOLD(1, float) } }
-            else        { if (yp_half) { LAUNCH_FOLD(2, half) } else { LAUNCH_FOLD(2, float) } }
+            if (R == 1)      { if (yp_half) { LAUNCH_FOLD(1, half) } else { LAUNCH_FOLD(1, float) } }
+            else if (R == 2) { if (yp_half) { LAUNCH_FOLD(2, half) } else { LAUNCH_FOLD(2, float) } }
+            else if (R <= 4) { if (yp_half) { LAUNCH_FOLD(4, half) } else { LAUNCH_FOLD(4, float) } }
+            else             { if (yp_half) { LAUNCH_FOLD(8, half) } else { LAUNCH_FOLD(8, float) } }
             #undef LAUNCH_FOLD
         }
         else

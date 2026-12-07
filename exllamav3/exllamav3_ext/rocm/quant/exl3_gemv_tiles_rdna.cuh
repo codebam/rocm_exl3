@@ -133,6 +133,16 @@ __device__ __forceinline__ uint32_t exl3_hash16(uint32_t src)
     return 0;
 }
 
+// Pin a 32-bit compile-time constant into an SGPR (non-volatile so LICM hoists
+// it out of the k-tile loop and CSE shares one SGPR across all uses), allowing
+// v_and_b32 / v_xor_b32 to use 32-bit VOP2/VOPD encodings instead of 64-bit literals.
+__device__ __forceinline__ uint32_t exl3_sgpr_const(uint32_t c)
+{
+    uint32_t s = c;
+    asm ("" : "+s"(s));
+    return s;
+}
+
 // Two hashed words -> the decoded pair (lo = word 0, hi = word 1), bit for bit
 // decode_3inst_2<cb> of the same two 16-bit indices.
 template <int cb>
@@ -149,8 +159,10 @@ __device__ __forceinline__ half2 exl3_decode_pair(uint32_t p0, uint32_t p1)
     }
     else
     {
-        p0 = exl3_lop3_6a(p0, 0x8fff8fffu, 0x3b603b60u);
-        p1 = exl3_lop3_6a(p1, 0x8fff8fffu, 0x3b603b60u);
+        const uint32_t m_and = exl3_sgpr_const(0x8fff8fffu);
+        const uint32_t m_xor = exl3_sgpr_const(0x3b603b60u);
+        p0 = exl3_lop3_6a(p0, m_and, m_xor);
+        p1 = exl3_lop3_6a(p1, m_and, m_xor);
         half2_uint32 xu0(p0);
         half2_uint32 xu1(p1);
         half2 d0 = __lows2half2(xu0.as_half2, xu1.as_half2);
@@ -369,44 +381,62 @@ __device__ __forceinline__ void exl3_dq8_4bits_fast(uint32_t a, uint32_t b, Frag
     frag1[1] = exl3_dq_pair<cb, false, false>(b >> 4,  b);
 }
 
-// Generic widths: dq8<3, cb, 4>, dq4, dq2 bit arithmetic verbatim (fshift is
-// the 64-bit funnel there: s2 + bits * k can exceed 31), fast pair decoder.
+// Generic widths: 32-bit funnel shifts + parallel shifts (no 64-bit fshift).
+// For all 32 lanes, s2 < 32 (K=3: {0,8,16,24}; K=5: {0,4..28}; K=6: {0,8,16,24};
+// K=7: {0,2..30}; K=8: {0}), so lo = __funnelshift_r(b, a, s2) and hi = a >> s2
+// form (merged >> s2) exactly; every window's low 16 bits match fshift bit-for-bit.
 
 template <int bits, int cb>
 __device__ __forceinline__ void exl3_dq8_3bits_fast(uint32_t a, uint32_t b, int s2, FragB& frag0, FragB& frag1)
 {
-    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    w7 = fshift(b, a, s2);
-    w6 = w7 >> bits;
-    w5 = w6 >> bits;
-    w4 = w5 >> bits;
-    w3 = fshift(b, a, s2 + bits * 4);
-    w2 = w3 >> bits;
-    w1 = w2 >> bits;
-    w0 = w1 >> bits;
-    frag0[0] = exl3_decode_3inst_2_fast<cb>(w0, w1);
-    frag0[1] = exl3_decode_3inst_2_fast<cb>(w2, w3);
-    frag1[0] = exl3_decode_3inst_2_fast<cb>(w4, w5);
-    frag1[1] = exl3_decode_3inst_2_fast<cb>(w6, w7);
+    uint32_t lo = __funnelshift_r(b, a, s2);
+    uint32_t hi = a >> s2;
+    uint32_t mid = __funnelshift_r(lo, hi, 18);
+    frag0[0] = exl3_dq_pair<cb, false, false>(mid >> 3, mid);
+    frag0[1] = exl3_dq_pair<cb, false, false>(lo >> 15, lo >> 12);
+    frag1[0] = exl3_dq_pair<cb, false, false>(lo >> 9,  lo >> 6);
+    frag1[1] = exl3_dq_pair<cb, false, false>(lo >> 3,  lo);
 }
 
 template <int bits, int cb>
 __device__ __forceinline__ void exl3_dq4_fast(uint32_t a, uint32_t b, int s2, FragB& frag)
 {
-    uint32_t w3 = fshift(b, a, s2);
-    uint32_t w2 = fshift(b, a, s2 + bits);
-    uint32_t w1 = fshift(b, a, s2 + bits * 2);
-    uint32_t w0 = fshift(b, a, s2 + bits * 3);
-    frag[0] = exl3_decode_3inst_2_fast<cb>(w0, w1);
-    frag[1] = exl3_decode_3inst_2_fast<cb>(w2, w3);
+    if constexpr (bits == 5)
+    {
+        uint32_t lo = __funnelshift_r(b, a, s2);
+        frag[0] = exl3_dq_pair<cb, false, false>(lo >> 15, lo >> 10);
+        frag[1] = exl3_dq_pair<cb, false, false>(lo >> 5,  lo);
+    }
+    else if constexpr (bits == 6)
+    {
+        uint32_t lo = __funnelshift_r(b, a, s2);
+        uint32_t hi = a >> s2;
+        uint32_t w0 = __funnelshift_r(lo, hi, 18);
+        frag[0] = exl3_dq_pair<cb, false, false>(w0,      lo >> 12);
+        frag[1] = exl3_dq_pair<cb, false, false>(lo >> 6, lo);
+    }
+    else if constexpr (bits == 8)
+    {
+        uint32_t w0 = __funnelshift_r(b, a, 24);
+        frag[0] = exl3_dq_pair<cb, false, true >(w0,     b);
+        frag[1] = exl3_dq_pair<cb, false, false>(b >> 8, b);
+    }
+    else
+    {
+        uint32_t w3 = fshift(b, a, s2);
+        uint32_t w2 = fshift(b, a, s2 + bits);
+        uint32_t w1 = fshift(b, a, s2 + bits * 2);
+        uint32_t w0 = fshift(b, a, s2 + bits * 3);
+        frag[0] = exl3_decode_3inst_2_fast<cb>(w0, w1);
+        frag[1] = exl3_decode_3inst_2_fast<cb>(w2, w3);
+    }
 }
 
 template <int bits, int cb>
 __device__ __forceinline__ half2 exl3_dq2_fast(uint32_t a, uint32_t b, int s2)
 {
-    uint32_t w1 = fshift(b, a, s2);
-    uint32_t w0 = fshift(b, a, s2 + bits);
-    return exl3_decode_3inst_2_fast<cb>(w0, w1);
+    uint32_t lo = __funnelshift_r(b, a, s2);
+    return exl3_dq_pair<cb, false, false>(lo >> bits, lo);
 }
 
 // Half-integer K + 0.5: dq8_half verbatim (the funnel shift is < 32, so one

@@ -14,6 +14,7 @@
 #include "../routing.cuh"
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
+    #include "../rocm/quant/exl3_mgemv_rdna.cuh"
 #endif
 
 std::tuple<at::Tensor, at::Tensor> blocksparse_mlp_routing(
@@ -181,35 +182,49 @@ bool BC_BlockSparseMLP::run_bszN_rdna
     if (yh2.numel() < (int64_t) 2 * S * Hi || interm_gu.numel() < (int64_t) 2 * S * I
         || interm_a2.numel() < (int64_t) S * I || out_d2.numel() < (int64_t) S * Ho) return false;
 
+    const int H = (int) out_bszn.size(-1);
+    at::Tensor dst = out_bszn.slice(0, 0, bsz);
+    const bool direct_out = dst.is_contiguous() && dst.scalar_type() == at::kFloat
+                            && H <= Ho && (int64_t) bsz * (Ho / 128) <= EXL3_MGEMV_RED_COUNTERS;
+
     exl3_rocm_moe_decode
     (
         y, selected_experts, routing_weights,
         rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
         down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
         yh2, interm_gu, interm_a2, out_d2,
-        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit
+        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit,
+        direct_out ? c10::optional<at::Tensor>(dst) : c10::nullopt
     );
 
-    const int H = (int) out_bszn.size(-1);
-    at::Tensor routed = out_d2.view({-1, Ho}).slice(0, 0, bsz).slice(1, 0, H);
-    at::Tensor dst = out_bszn.slice(0, 0, bsz);
+    if (!direct_out)
+    {
+        at::Tensor routed = out_d2.view({-1, Ho}).slice(0, 0, bsz).slice(1, 0, H);
+        dst.copy_(routed);
+    }
     if (shared_experts && out_d_sh)
     {
         at::Tensor x_dense = y.unsqueeze(0);
         at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, bsz);
         shared_experts->run_bszN(x_dense, out_d_sh_n);
         at::Tensor sh = out_d_sh_n.view({bsz, -1}).slice(1, 0, H);
-        dst.copy_(routed);
         if (shared_gate)
         {
-            at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
-            dst.addcmul_(g, sh);
+            if (sh.is_contiguous() && dst.is_contiguous() && y.size(-1) == H
+                && shared_gate->weight.scalar_type() == at::kHalf
+                && shared_gate->weight.is_contiguous() && shared_gate->weight.numel() == H)
+            {
+                add_sigmoid_gate_proj(sh, y, dst, shared_gate->weight.reshape({-1, 1}));
+            }
+            else
+            {
+                at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
+                dst.addcmul_(g, sh);
+            }
         }
         else
             dst.add_(sh);
     }
-    else
-        dst.copy_(routed);
     return true;
 }
 #endif

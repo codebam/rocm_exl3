@@ -874,6 +874,101 @@ def _dsa_indexer_fewq_kernel(
     tl.store(scores + r_stride + offs_n, acc.to(scores.dtype.element_ty), mask = valid_n)
 
 
+@triton.jit(do_not_specialize = ["T", "R", "q_pos0", "bound_max", "num_pages_per_row", "S_stride"],
+            debug = dsa_debug_bounds)
+def _dsa_indexer_fewq_mq_kernel(
+    q_idx,               # (R, H_i, D_i) fp16, rope applied
+    w,                   # (R, H_i) fp16 raw head weights (unused when UNIFORM_W != 0)
+    k_idx,               # (T, D_i) fp16 indexer keys, rope applied; paged when EPP > 0
+    scores,              # (R, S_stride) fp16 or fp32 out (the accumulation is fp32 either way)
+    T,
+    R,
+    q_pos0,
+    bound_max,
+    block_table,         # EPP > 0: i32 page table of the (single) job
+    num_pages_per_row,   # unused (signature parity with _dsa_indexer_fewq_kernel)
+    H_i: tl.constexpr,
+    R_MAX: tl.constexpr, # 1 for single-query, else M_PAD // H_i (>= R, pow2 H_i)
+    M_PAD: tl.constexpr, # power-of-2 MMA M dim >= max(16, R * H_i)
+    D_i: tl.constexpr,
+    S_stride,
+    compress_rate: tl.constexpr,
+    scale: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EPP: tl.constexpr = 0,
+    UNIFORM_W: tl.constexpr = 0,
+    DEBUG_BOUNDS: tl.constexpr = 0,
+    DEBUG_PAGES: tl.constexpr = 0,
+):
+    """Multi-query fewq variant (decode / MTP verify, single job): packs (R, H_i) into the
+    MMA M dim so each pooled-key tile is loaded ONCE across all R queries instead of R DRAM
+    sweeps. UNIFORM_W != 0 skips the dead unit-weight load for QSA."""
+    pid_n = tl.program_id(1)
+    if pid_n * BLOCK_N >= T:
+        return
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_n = offs_n < T
+
+    max_bound = tl.minimum((q_pos0 + R) // compress_rate, bound_max)
+    if pid_n * BLOCK_N >= max_bound:
+        if R_MAX == 1:
+            neg_inf = tl.full((BLOCK_N,), -float("inf"), scores.dtype.element_ty)
+            tl.store(scores + offs_n, neg_inf, mask = valid_n)
+        else:
+            R_PAD: tl.constexpr = M_PAD // H_i
+            offs_r = tl.arange(0, R_PAD)
+            valid_r = offs_r < R
+            neg_inf = tl.full((R_PAD, BLOCK_N), -float("inf"), scores.dtype.element_ty)
+            tl.store(scores + offs_r[:, None].to(tl.int64) * S_stride + offs_n[None, :],
+                     neg_inf, mask = valid_r[:, None] & valid_n[None, :])
+        return
+
+    offs_d = tl.arange(0, D_i)
+    offs_m = tl.arange(0, M_PAD)
+    valid_m = offs_m < R * H_i
+    qm = tl.load(q_idx + offs_m[:, None].to(tl.int64) * D_i + offs_d[None, :],
+                 mask = valid_m[:, None], other = 0.0)                     # (M_PAD, D_i)
+
+    if EPP > 0:
+        if EPP % BLOCK_N == 0:
+            phys = tl.load(block_table + (pid_n * BLOCK_N) // EPP)
+            if DEBUG_BOUNDS:
+                tl.device_assert((phys >= 0) & (phys < DEBUG_PAGES), "dsa_fewq_mq: pool page OOB")
+            k_rows = phys.to(tl.int64) * EPP + (pid_n * BLOCK_N) % EPP + tl.arange(0, BLOCK_N)
+        else:
+            phys = tl.load(block_table + offs_n // EPP, mask = valid_n, other = 0)
+            if DEBUG_BOUNDS:
+                tl.device_assert(tl.where(valid_n, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_fewq_mq: pool page OOB")
+            k_rows = phys.to(tl.int64) * EPP + offs_n % EPP
+    else:
+        k_rows = offs_n.to(tl.int64)
+    k = tl.load(k_idx + k_rows[:, None] * D_i + offs_d[None, :],
+                mask = valid_n[:, None], other = 0.0)                      # (BLOCK_N, D_i)
+
+    logits = tl.dot(qm, tl.trans(k))                                       # (M_PAD, BLOCK_N)
+    act = tl.maximum(logits, 0.0)
+    if UNIFORM_W == 0:
+        wm = tl.load(w + offs_m, mask = valid_m, other = 0.0).to(tl.float32)
+        act = act * wm[:, None]
+    elif R_MAX == 1:
+        act = tl.where(valid_m[:, None], act, 0.0)
+
+    if R_MAX == 1:
+        acc = tl.sum(act, axis = 0) * scale
+        bound = tl.minimum((q_pos0 + 1) // compress_rate, bound_max)
+        acc = tl.where(offs_n < bound, acc, -float("inf"))
+        tl.store(scores + offs_n, acc.to(scores.dtype.element_ty), mask = valid_n)
+    else:
+        R_PAD: tl.constexpr = M_PAD // H_i
+        offs_r = tl.arange(0, R_PAD)
+        valid_r = offs_r < R
+        acc = tl.sum(tl.reshape(act, (R_PAD, H_i, BLOCK_N)), axis = 1) * scale
+        bound = tl.minimum((q_pos0 + offs_r + 1) // compress_rate, bound_max)
+        acc = tl.where(offs_n[None, :] < bound[:, None], acc, -float("inf"))
+        tl.store(scores + offs_r[:, None].to(tl.int64) * S_stride + offs_n[None, :],
+                 acc.to(scores.dtype.element_ty), mask = valid_r[:, None] & valid_n[None, :])
+
+
 @triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])
 def _dsa_pool_update_kernel(
     plane,               # flat (pages * page_size, 2 * D) packed [k || gate] rows
@@ -1397,6 +1492,7 @@ def dsa_indexer_scores(
     block_table = None,      # (npr,) or (1, npr) i32 page table of the (single) job
     epp = 0,                 # pool entries per page (paged mode)
     scale = None,            # None: D_i ** -0.5 * H_i ** -0.5 (DSA); QSA passes dk ** -0.5
+    uniform_w = False,       # True: skip loading unit head weights (QSA)
 ):
     """Indexer scores (R, T) with -inf past each query's causal entry bound
     min((q_pos0 + r + 1) // compress_rate, bound_max); feed to topk. fp16 unless the caller
@@ -1410,6 +1506,10 @@ def dsa_indexer_scores(
         bt, epp = 0, 0
     else:
         bt = block_table.reshape(-1)
+    # Match BLOCK_N to EPP when EPP divides BLOCK_N (e.g. QSA EPP=64): hits the fast
+    # scalar-page coalesced load path (EPP % BLOCK_N == 0) instead of per-row page gathers.
+    if epp > 0 and epp < block_n and block_n % epp == 0 and epp >= 32:
+        block_n = epp
     dbg = 1 if (dsa_debug_bounds and epp) else 0
     dbg_pages = -(-k_idx.shape[0] // epp) if dbg else 0
     # S_stride is a runtime (do_not_specialize) row stride of the score matrix, so varying
@@ -1427,7 +1527,28 @@ def dsa_indexer_scores(
             and scores.stride(1) == 1 and scores.stride(0) == S_stride, \
             "dsa_indexer_scores: score backing must be a row-contiguous (>= R, >= T rounded to the tile) view"
     with torch.cuda.device(q_idx.device):
-        if R <= 4:
+        mq_ok = (R == 1 and uniform_w) or (2 <= R <= 8 and (H_i & (H_i - 1)) == 0 and R * H_i <= 32)
+        if mq_ok:
+            m_pad = max(triton.next_power_of_2(R * H_i), 16)
+            r_max = 1 if R == 1 else (m_pad // H_i)
+            uw = 1 if uniform_w else 0
+            f_args = (q_idx, weights, k_idx, scores, T, R, q_pos0, bound_max, bt, 0)
+            def mq_consts(bn):
+                return dict(
+                    H_i = H_i, R_MAX = r_max, M_PAD = m_pad, D_i = D_i,
+                    S_stride = S_stride, compress_rate = compress_rate,
+                    scale = scale, BLOCK_N = bn, EPP = epp, UNIFORM_W = uw,
+                    DEBUG_BOUNDS = dbg, DEBUG_PAGES = dbg_pages,
+                )
+            block_n = pick_config(
+                q_idx.device, "dsa_indexer_fewq_mq",
+                (H_i, r_max, m_pad, D_i, compress_rate, epp, uw, dbg, num_warps, num_stages, block_n),
+                halving_ladder(block_n),
+                lambda bn: shared_bytes(_dsa_indexer_fewq_mq_kernel, f_args, **mq_consts(bn),
+                                        num_warps = num_warps, num_stages = num_stages))
+            grid = (1, triton.cdiv(max(T, 1), block_n))
+            _dsa_indexer_fewq_mq_kernel[grid](*f_args, **mq_consts(block_n), num_warps = num_warps, num_stages = num_stages)
+        elif R <= 4:
             # Few-query (decode) shape: heads as the MMA M dim, one dot per key tile --
             # the query-tiled kernel degenerates to a serial head loop over padding here
             f_args = (q_idx, weights, k_idx, scores, T, R, q_pos0, bound_max, bt, 0)

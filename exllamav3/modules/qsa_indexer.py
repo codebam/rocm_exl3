@@ -324,12 +324,12 @@ class QSAIndexer(Module):
             if block_table is None:
                 return dsa_indexer_scores(
                     q_slab, self._sel_weights(rows, dev), pool_flat[t0 : t1], pos0 + r0 - t0 * cr,
-                    cr, t1 - t0, scores = sc, scale = self.scale,
+                    cr, t1 - t0, scores = sc, scale = self.scale, uniform_w = True,
                 )
             bt = block_table[t0 // epp : -(-t1 // epp)] if t0 else block_table
             return dsa_indexer_scores(
                 q_slab, self._sel_weights(rows, dev), pool_flat, pos0 + r0 - t0 * cr, cr, t1 - t0,
-                scores = sc, block_table = bt, epp = epp, scale = self.scale,
+                scores = sc, block_table = bt, epp = epp, scale = self.scale, uniform_w = True,
             )
 
         for r0 in range(0, R, self.SEL_SLAB):
@@ -348,28 +348,46 @@ class QSAIndexer(Module):
                 sc = tile_scores(q_slab, rows, 0, T_slab)
                 ext.dsa_topk(sc, pool_idx, min(k_sel, T_slab), None, 0)
             else:
-                # Tiled: each tile's local top-k becomes candidate slot 1 next to the running set
-                # in slot 0, and the native merge reduces the pair under the single-pass kernel's
-                # own total order (score descending, index ascending), emitting the merged set --
-                # with scores -- into slot 0 of the other workspace for the next tile. Workspaces
-                # are fixed-size per call, so the allocator reuses them across chunks
-                ws = [(torch.empty((rows, 2, kp), dtype = torch.int32, device = dev),
-                       torch.empty((rows, 2, kp), dtype = self.SCORE_DTYPE, device = dev),
-                       torch.zeros((rows, 2), dtype = torch.int32, device = dev)) for _ in range(2)]
-                cur = 0
+                # Tiled: batch up to G tiles into the candidate workspace before calling
+                # dsa_topk_merge_tiles (skipping any merge on tile 0), under dsa_topk's exact
+                # total order (score descending, index ascending). Scratch buffers reuse
+                # g_tensor_cache.get_scratch so decode/verify calls avoid per-call allocations.
                 tiles = list(range(0, T_slab, t_tile))
-                for n, t0 in enumerate(tiles):
-                    t1 = min(t0 + t_tile, T_slab)
-                    sc = tile_scores(q_slab, rows, t0, t1)
-                    w_idx, w_scr, w_cnt = ws[cur]
-                    ext.dsa_topk_tile(sc, w_idx, w_scr, w_cnt, 1, min(k_sel, t1 - t0), t0)
-                    if n == len(tiles) - 1:
-                        ext.dsa_topk_merge_tiles(w_idx, w_scr, w_cnt, pool_idx, None, None, k_sel)
-                    else:
-                        n_idx, n_scr, n_cnt = ws[cur ^ 1]
-                        ext.dsa_topk_merge_tiles(
-                            w_idx, w_scr, w_cnt, n_idx[:, 0], n_scr[:, 0], n_cnt[:, 0], k_sel)
-                        cur ^= 1
+                n_tiles = len(tiles)
+                G = min(n_tiles, 8)
+                w_idx = g_tensor_cache.get_scratch(dev, rows * G * kp, torch.int32, "qsa_tw_idx", rows).view(rows, G, kp)
+                w_scr = g_tensor_cache.get_scratch(dev, rows * G * kp, self.SCORE_DTYPE, "qsa_tw_scr", rows).view(rows, G, kp)
+                w_cnt = g_tensor_cache.get_scratch(dev, rows * G, torch.int32, "qsa_tw_cnt", rows).view(rows, G)
+                if n_tiles <= G:
+                    for slot, t0 in enumerate(tiles):
+                        t1 = min(t0 + t_tile, T_slab)
+                        sc = tile_scores(q_slab, rows, t0, t1)
+                        ext.dsa_topk_tile(sc, w_idx, w_scr, w_cnt, slot, min(k_sel, t1 - t0), t0)
+                    ext.dsa_topk_merge_tiles(w_idx, w_scr, w_cnt, pool_idx, None, None, k_sel)
+                else:
+                    c_idx = g_tensor_cache.get_scratch(dev, rows * kp, torch.int32, "qsa_tc_idx", rows).view(rows, kp)
+                    c_scr = g_tensor_cache.get_scratch(dev, rows * kp, self.SCORE_DTYPE, "qsa_tc_scr", rows).view(rows, kp)
+                    c_cnt = g_tensor_cache.get_scratch(dev, rows, torch.int32, "qsa_tc_cnt", rows).view(rows)
+                    pos = 0
+                    slot = 0
+                    while pos < n_tiles:
+                        while pos < n_tiles and slot < G:
+                            t0 = tiles[pos]
+                            t1 = min(t0 + t_tile, T_slab)
+                            sc = tile_scores(q_slab, rows, t0, t1)
+                            ext.dsa_topk_tile(sc, w_idx, w_scr, w_cnt, slot, min(k_sel, t1 - t0), t0)
+                            pos += 1
+                            slot += 1
+                        if slot < G:
+                            w_cnt[:, slot:].zero_()
+                        if pos == n_tiles:
+                            ext.dsa_topk_merge_tiles(w_idx, w_scr, w_cnt, pool_idx, None, None, k_sel)
+                        else:
+                            ext.dsa_topk_merge_tiles(w_idx, w_scr, w_cnt, c_idx, c_scr, c_cnt, k_sel)
+                            w_idx[:, 0].copy_(c_idx)
+                            w_scr[:, 0].copy_(c_scr)
+                            w_cnt[:, 0].copy_(c_cnt)
+                            slot = 1
             if expand:
                 with torch.cuda.device(dev):
                     _dsa_pool_expand_kernel[(rows, triton.cdiv(k_pad, 256))](
@@ -726,8 +744,8 @@ class QSAIndexer(Module):
         from ..cache.quant import CacheLayer_quant
         bsz, seq = q.shape[:2]
         is_quant = isinstance(layer, CacheLayer_quant)
-        if not is_quant:
-            page_size = layer.k.shape[1]
+        if not is_quant or layer.compand_a == 0.0:
+            page_size = layer.qk.shape[1] if is_quant else layer.k.shape[1]
             cr = self.compress_ratio
             if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
                                       attn.num_kv_heads, attn.head_dim, cr, page_size)
@@ -736,8 +754,13 @@ class QSAIndexer(Module):
                     kp = -(-self.block_topk // 32) * 32
                     pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
                     o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
-                    k_flat = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
-                    v_flat = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
+                    if is_quant:
+                        qk, sk, qv, sv, kb, vb = layer.get_qkv()
+                        k_arg, v_arg, qc = qk, qv, (sk, sv, kb, vb)
+                    else:
+                        k_arg = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
+                        v_arg = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
+                        qc = None
                     pool_flat = layer.pooled.view(-1, self.head_dim)
                     epp = layer.pooled.shape[1]
                     bt = block_table.int()
@@ -749,9 +772,10 @@ class QSAIndexer(Module):
                             pool_idx, block_table = bt_b, epp = epp, expand = False,
                         )
                         qsa_sparse_attend_union(
-                            q[b].contiguous(), k_flat, v_flat, pool_idx, pos0,
+                            q[b].contiguous(), k_arg, v_arg, pool_idx, pos0,
                             self.block_topk, cr, attn.sm_scale,
                             block_table = bt_b, page_size = page_size, out = o[b],
+                            qc = qc, n_kv_heads = attn.num_kv_heads,
                         )
                     return o
                 except NoFittingConfig:

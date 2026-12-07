@@ -1193,8 +1193,9 @@ class GatedDeltaNet(Module):
         device = self.device
         f = self.fdim_qkv
         nv, hv = self.num_v_heads, self.v_head_dim
-        qkv             = g_tensor_cache.get(device, (bsz, seqlen, f), torch.float, "s_qkv")
-        z               = g_tensor_cache.get(device, (bsz, seqlen, nv, hv), torch.float, "s_z")
+        proj_dtype = torch.float if getattr(self, "multi_qkvz", None) is not None else _proj_dtype
+        qkv             = g_tensor_cache.get(device, (bsz, seqlen, f), proj_dtype, "s_qkv")
+        z               = g_tensor_cache.get(device, (bsz, seqlen, nv, hv), proj_dtype, "s_z")
         ba              = g_tensor_cache.get(device, (bsz, seqlen, 2 * nv), torch.float, "s_ba")
         if history:
             # Speculative-pass slot: the scan inputs land in the cache's staging buffers, which
@@ -1418,10 +1419,20 @@ class GatedDeltaNet(Module):
                 qkv, z = self.project_qkvz_sliced(x, bsz, seqlen)
             else:
                 qkv = self.qkv_proj.forward(x, params, out_dtype = _proj_dtype)
-                z = self.z_proj.forward(x, params)   # fp32: the gated norm takes a bf16 or fp32 gate
+                z = self.z_proj.forward(x, params, out_dtype = _proj_dtype)
             z = z.view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
-            b = self.b_proj.forward(x, params)
-            a = self.a_proj.forward(x, params)
+            if (
+                self.bc_split and self.ba_weight_filled and
+                x.dtype == torch.half and x.is_contiguous() and
+                x.shape[-1] == self.ba_weight_t.shape[1]
+            ):
+                ba = torch.empty((bsz, seqlen, 2 * self.num_v_heads), dtype = torch.float, device = self.device)
+                ext.gdn_ba_gemv(x, self.ba_weight_t, self.ba_bias, ba)
+                b = ba[:, :, :self.num_v_heads]
+                a = ba[:, :, self.num_v_heads:]
+            else:
+                b = self.b_proj.forward(x, params)
+                a = self.a_proj.forward(x, params)
 
             if _conv_token_major and bsz * seqlen > 32:
                 mixed_qkv, conv_token_major = qkv, True   # the decode kernel wants channel-major bf16

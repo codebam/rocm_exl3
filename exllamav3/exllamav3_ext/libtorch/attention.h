@@ -229,6 +229,8 @@ struct BC_Attention
         std::shared_ptr<TritonKernel> k_qsa_stage, k_qsa_raw_append, k_qsa_pool_update,
             k_qsa_fewq, k_qsa_expand, k_qsa_split, k_qsa_combine;
         int qsa_fewq_gy = 0;
+        int qsa_fewq_bn = 128;
+        bool qsa_fewq_mq = false;
         int qsa_splits = 0;
         int qsa_split_len = 0;
         int qsa_programs = 0;

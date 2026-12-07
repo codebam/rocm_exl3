@@ -1,5 +1,6 @@
 #include <Python.h>
 #include "gated_delta_net.h"
+#include <numeric>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
@@ -122,6 +123,48 @@ void BC_GatedDeltaNetSplit::configure_slot
         s.qkvz_xh = at::empty({2, R, s.qkv_xh.size(-1)}, s.qkv_xh.options());
     }
 
+#if defined(USE_ROCM)
+    // ROCm RDNA list-mode merge for qkv_proj + z_proj via exl3_mgemm_gr (hits exl3_mgemv_multirow
+    // / exl3_mgemv when R <= 8): cuts 4 launches (2x had + 2x dot) down to 2 launches
+    s.use_qkvz_list = false;
+    {
+        int R = bsz * seqlen;
+        int K_in = (int) s.qkv_xh.size(-1);
+        int N_qkv = (int) s.qkv.size(2);
+        int N_z = (int) s.z_flat.size(2);
+        if (!qkvz_ptrs_trellis.has_value() && !kda && R >= 1 && R <= 8 &&
+            qkv_proj && z_proj &&
+            qkv_proj->K == z_proj->K && qkv_proj->mcg == z_proj->mcg && qkv_proj->mul1 == z_proj->mul1 &&
+            qkv_proj->suh.defined() && z_proj->suh.defined() &&
+            qkv_proj->svh.defined() && z_proj->svh.defined() &&
+            qkv_proj->trellis.size(0) == z_proj->trellis.size(0) &&
+            s.qkv.scalar_type() == s.z_flat.scalar_type() &&
+            (s.qkv.scalar_type() == at::kFloat || s.qkv.scalar_type() == at::kHalf) &&
+            K_in % 128 == 0 && N_qkv % 128 == 0 && N_z % 128 == 0)
+        {
+            auto dev = s.qkv.device();
+            auto i64_opt = at::TensorOptions().dtype(at::kLong);
+            auto i32_opt = at::TensorOptions().dtype(at::kInt);
+            if (!qkvz_list_trellis.defined())
+            {
+                std::vector<int64_t> tr_ptrs  = {(int64_t) qkv_proj->trellis.data_ptr(), (int64_t) z_proj->trellis.data_ptr()};
+                std::vector<int64_t> suh_ptrs = {(int64_t) qkv_proj->suh.data_ptr(),     (int64_t) z_proj->suh.data_ptr()};
+                std::vector<int64_t> svh_ptrs = {(int64_t) qkv_proj->svh.data_ptr(),     (int64_t) z_proj->svh.data_ptr()};
+                std::vector<int32_t> n_list   = {N_qkv, N_z};
+                qkvz_list_trellis = at::tensor(tr_ptrs,  i64_opt).to(dev);
+                qkvz_list_suh     = at::tensor(suh_ptrs, i64_opt).to(dev);
+                qkvz_list_svh     = at::tensor(svh_ptrs, i64_opt).to(dev);
+                qkvz_list_size_n  = at::tensor(n_list,   i32_opt).to(dev);
+                qkvz_list_n_div   = std::gcd(N_qkv, N_z);
+            }
+            std::vector<int64_t> c_ptrs = {(int64_t) s.qkv.data_ptr(), (int64_t) s.z_flat.data_ptr()};
+            s.qkvz_list_c_ptrs = at::tensor(c_ptrs, i64_opt).to(dev);
+            s.qkvz_list_xh     = at::empty({2, R, K_in}, s.qkv_xh.options());
+            s.use_qkvz_list    = true;
+        }
+    }
+#endif
+
     TORCH_CHECK(s.qkv.is_contiguous() && s.z.is_contiguous() && s.ba.is_contiguous() &&
                 s.beta.is_contiguous() && s.g.is_contiguous() && s.mixed_qkv.is_contiguous() &&
                 s.conv_out.is_contiguous() && s.core_attn_out.is_contiguous() &&
@@ -232,6 +275,11 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
 {
     int R = (int) (x.size(0) * x.size(1));
     bool use_qkvz = qkvz_ptrs_trellis.has_value() && !kda && R <= 32;
+#if defined(USE_ROCM)
+    bool use_qkvz_list = !use_qkvz && !kda && s.use_qkvz_list;
+#else
+    bool use_qkvz_list = false;
+#endif
 
     // qkv/z projections: bypass BC_LinearEXL3::run_gr, which hard-refuses graph capture above 1
     // row -- call exl3_gemm_gr directly with this slot's own xh scratch instead, exactly like
@@ -246,6 +294,24 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
                       c10::nullopt, c10::nullopt, qkvz_K, -1, qkvz_mcg, qkvz_mul1, -1, -1, 0, graph,
                       1, qkvz_size_n, s.qkvz_c_ptrs, qkvz_n_stride, qkvz_had_src, 2);
     }
+#if defined(USE_ROCM)
+    else if (use_qkvz_list)
+    {
+        // Both projections as one list-mode mgemm into s.qkv and s.z_flat
+        TORCH_CHECK(x.is_contiguous(), "BC_GatedDeltaNetSplit: input must be contiguous");
+        at::Tensor x3 = x.view({1, R, x.size(2)});
+        int max_n = std::max((int) s.qkv.size(2), (int) s.z_flat.size(2));
+        at::Tensor carrier = (s.qkv.size(2) >= s.z_flat.size(2) ? s.qkv : s.z_flat).view({1, R, max_n});
+        exl3_mgemm_gr(x3, qkvz_list_trellis, carrier, qkvz_list_suh, s.qkvz_list_xh, qkvz_list_svh,
+                      c10::nullopt, c10::nullopt, qkv_proj->K, -1, qkv_proj->mcg, qkv_proj->mul1,
+                      -1, -1, 0, graph, 1, qkvz_list_size_n, s.qkvz_list_c_ptrs,
+                      c10::nullopt, c10::nullopt, 0, qkvz_list_n_div);
+        if (qkv_proj->bias)
+            add_gr(s.qkv, qkv_proj->bias.value(), s.qkv, graph);
+        if (z_proj->bias)
+            add_gr(s.z_flat, z_proj->bias.value(), s.z_flat, graph);
+    }
+#endif
     else
     {
         exl3_gemm_gr(x, qkv_proj->trellis, s.qkv, qkv_proj->suh, s.qkv_xh, qkv_proj->svh, -1, qkv_proj->mcg, qkv_proj->mul1, 0, graph);
@@ -273,28 +339,21 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     }
     else
     {
-        if (!use_qkvz)
+        if (!use_qkvz && !use_qkvz_list)
         {
             exl3_gemm_gr(x, z_proj->trellis, s.z_flat, z_proj->suh, s.z_xh, z_proj->svh, -1, z_proj->mcg, z_proj->mul1, 0, graph);
             if (z_proj->bias)
                 add_gr(s.z_flat, z_proj->bias.value(), s.z_flat, graph);
         }
 
-        gdn_ba_gemv_gr(x, ba_weight_t, ba_bias, s.ba, graph);
-
-        gated_delta_net_fused_op_3_gr
-        (
-            s.qkv, s.ba,
-            dt_bias, a_log,
-            s.mixed_qkv, s.beta, s.g,
-            beta_scale,
-            graph
-        );
+        // Fused b/a GEMV + beta/g activation epilogue; conv1d reads token-major s.qkv directly,
+        // eliminating both s.mixed_qkv transpose and the gated_delta_net_fused_op_3 launch.
+        gdn_ba_gemv_beta_g_gr(x, ba_weight_t, ba_bias, dt_bias, a_log, s.beta, s.g, beta_scale, graph);
     }
 
     cuda_causal_conv1d_update_gr
     (
-        s.mixed_qkv,
+        kda ? s.mixed_qkv : s.qkv,
         conv_state,
         slots,
         conv1d_weight,
@@ -302,7 +361,10 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         s.conv_out,
         true,
         history,
-        graph
+        graph,
+        false,
+        c10::nullopt,
+        !kda
     );
 
     cuda_recurrent_gated_delta_rule_gr
@@ -381,6 +443,13 @@ void BC_GatedDeltaNetSplit::run_bszN
     }
 
     std::vector<PPTR> args;
+    int R = (int) (x.size(0) * x.size(1));
+    bool use_qkvz = qkvz_ptrs_trellis.has_value() && !kda && R <= 32;
+#if defined(USE_ROCM)
+    bool use_qkvz_list = !use_qkvz && !kda && s.use_qkvz_list;
+#else
+    bool use_qkvz_list = false;
+#endif
     if (kda)
         args = std::vector<PPTR>
         {
@@ -394,10 +463,10 @@ void BC_GatedDeltaNetSplit::run_bszN
             PPTR(GP_gdn_rule_slots, (void*) slots_scan.data_ptr()),
             PPTR(GP_gemm_C,         (void*) y.data_ptr())           // o_proj output
         };
-    else if (qkvz_ptrs_trellis.has_value() && (int) (x.size(0) * x.size(1)) <= 32)
+    else if (use_qkvz || use_qkvz_list)
         args = std::vector<PPTR>
         {
-            PPTR(GP_mgemm_A,        (void*) x.data_ptr()),          // sliced qkv+z bundle input
+            PPTR(GP_mgemm_A,        (void*) x.data_ptr()),          // merged qkv+z input
             PPTR(GP_gdn_ba_x,       (void*) x.data_ptr()),
             PPTR(GP_conv1d_state,   (void*) conv_state.data_ptr()),
             PPTR(GP_conv1d_slots,   (void*) slots.data_ptr()),

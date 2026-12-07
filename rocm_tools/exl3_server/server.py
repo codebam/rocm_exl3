@@ -43,12 +43,6 @@ History is normalized for the model's template (messages.py).
 import sys, os
 from pathlib import Path
 
-# HIP graphs off unless asked for (EXL3_ROCM_HIP_GRAPHS=1). With them on (the ROCm >= 7.14
-# default), long serving sessions on hybrid models died with a GPU memory access fault reading
-# near address 0 after ~200k decode tokens; the same load with them off ran 423k tokens clean,
-# at the same decode speed. Read by the extension at the first graph step, so set it early.
-os.environ.setdefault("EXL3_ROCM_HIP_GRAPHS", "0")
-
 # CPU MoE offload (-mcl / -mcs): pin the expert workers one per physical core, with the host
 # process kept off their logical processors (EXL3_MOE_HOST_CORES), unless asked otherwise.
 # Upstream leaves pinning off on Linux, trusting the scheduler; on an 18-core i9-9980XE
@@ -83,6 +77,9 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 
 import torch
+# HIP graphs off on ROCm unless asked for (EXL3_GRAPHS=1). Read lazily on the first Graph().
+if torch.version.hip:
+    os.environ.setdefault("EXL3_GRAPHS", "0")
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -1059,15 +1056,73 @@ class ChatOutput:
 
 
 def merge_delta(acc: dict, delta: dict) -> dict:
-    """Accumulate delta fields into acc: text fields concatenate, list fields extend."""
+    """Accumulate delta fields into acc: text fields concatenate, list fields extend (merging
+    consecutive streaming tool_calls argument chunks for the same index)."""
     for k, v in delta.items():
         if isinstance(v, str):
             acc[k] = acc.get(k, "") + v
         elif isinstance(v, list):
-            acc[k] = acc.get(k, []) + v
+            if k == "tool_calls" and acc.get(k):
+                dst = list(acc[k])
+                for entry in v:
+                    if ("id" not in entry and dst and dst[-1].get("index") == entry.get("index")
+                            and "function" in dst[-1] and "function" in entry
+                            and "arguments" in dst[-1]["function"] and "arguments" in entry["function"]):
+                        dst[-1] = {
+                            **dst[-1],
+                            "function": {
+                                **dst[-1]["function"],
+                                "arguments": dst[-1]["function"]["arguments"] + entry["function"]["arguments"],
+                            },
+                        }
+                    else:
+                        dst.append(entry)
+                acc[k] = dst
+            else:
+                acc[k] = acc.get(k, []) + v
         else:
             acc[k] = v
     return acc
+
+
+async def _iter_job_batches(job):
+    """Yield lists of result dicts from job, coalescing consecutive results already queued on an
+    AsyncJob (e.g. multiple tokens accepted in one speculative step) while preserving exact
+    AsyncJob.__aiter__ cancellation, error, and EOS semantics."""
+    queue = getattr(job, "queue", None)
+    if not isinstance(queue, asyncio.Queue):
+        async for r in job:
+            yield [r]
+        return
+    while not getattr(job, "cancelled", False):
+        first = await queue.get()
+        if isinstance(first, Exception):
+            raise first
+        if not isinstance(first, dict):   # _CANCELLED_SENTINEL
+            break
+        batch = [first]
+        pending_err = None
+        cancelled = False
+        if not first.get("eos"):
+            while not getattr(job, "cancelled", False):
+                try:
+                    nxt = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if isinstance(nxt, Exception):
+                    pending_err = nxt
+                    break
+                if not isinstance(nxt, dict):   # _CANCELLED_SENTINEL
+                    cancelled = True
+                    break
+                batch.append(nxt)
+                if nxt.get("eos"):
+                    break
+        yield batch
+        if batch[-1].get("eos") or cancelled:
+            break
+        if pending_err is not None:
+            raise pending_err
 
 
 async def collect_chat(out: ChatOutput, request: Request) -> tuple[dict, dict]:
@@ -1173,6 +1228,8 @@ async def lifespan(app: FastAPI):
         num_draft_tokens = a.num_draft_tokens,
         ngram_match_min = a.ngram_match_min,
         ngram_corpus = getattr(a, "ngram_corpus", None),   # v1.5.3 model_init -ngram_corpus
+        hybrid_draft_tokens = getattr(a, "hybrid_draft_tokens", 0),
+        sparse_draft_head = getattr(a, "sparse_draft_head", 0),
         dynamic_draft_tokens = a.dynamic_draft,
         draft_confidence = a.draft_confidence,
         max_chunk_size = a.prefill_chunk_size,
@@ -1180,8 +1237,8 @@ async def lifespan(app: FastAPI):
         recurrent_cache_size = int(a.recurrent_cache_size * 1024 ** 3),
     )
     if torch.version.hip:
-        graphs = os.environ.get("EXL3_ROCM_HIP_GRAPHS") == "1"
-        print(f" -- HIP graphs {'ON (EXL3_ROCM_HIP_GRAPHS=1)' if graphs else 'off (EXL3_ROCM_HIP_GRAPHS=1 turns them on)'}", flush = True)
+        graphs = os.environ.get("EXL3_GRAPHS") == "1"
+        print(f" -- HIP graphs {'ON (EXL3_GRAPHS=1)' if graphs else 'off (EXL3_GRAPHS=1 turns them on)'}", flush = True)
     print(f" -- Server ready: http://{a.host}:{a.port} (model: {state.model_name}, "
           f"context: {state.context_length} tokens)", flush = True)
     webui = start_webui(a)
@@ -1369,12 +1426,14 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
             try:
                 yield chunk({"role": "assistant", "content": ""})
                 last_sent = time.time()
-                async for r in job:
-                    delta = out.feed(r)
-                    if r.get("eos"):
-                        final = r
-                        done = True
-                        merge_delta(delta, out.flush())
+                async for batch in _iter_job_batches(job):
+                    delta = {}
+                    for r in batch:
+                        merge_delta(delta, out.feed(r))
+                        if r.get("eos"):
+                            final = r
+                            done = True
+                            merge_delta(delta, out.flush())
                     # While output is held back (a typed tool argument, text that may open a
                     # call) the live timings still go out a few times a second, so the client's
                     # token counter keeps moving
@@ -1507,13 +1566,17 @@ async def completions(request: Request, body: CompletionRequest):
             failed = False
             watch = DisconnectWatch(request, job)
             try:
-                async for r in job:
-                    text = r.get("text", "")
-                    if text:
-                        yield chunk(text)
-                    if r.get("eos"):
-                        final = r
-                        done = True
+                async for batch in _iter_job_batches(job):
+                    parts = []
+                    for r in batch:
+                        t = r.get("text", "")
+                        if t:
+                            parts.append(t)
+                        if r.get("eos"):
+                            final = r
+                            done = True
+                    if parts:
+                        yield chunk("".join(parts))
                 if watch.disconnected:
                     done = True
                     return
@@ -1684,17 +1747,22 @@ async def native_completion(request: Request, body: NativeCompletionRequest):
             failed = False
             watch = DisconnectWatch(request, job)
             try:
-                async for r in job:
-                    text = r.get("text", "")
-                    tids = r.get("token_ids")
-                    if tids is not None:
-                        tokens_all += tids.flatten().tolist()
-                    if text:
+                async for batch in _iter_job_batches(job):
+                    parts = []
+                    for r in batch:
+                        t = r.get("text", "")
+                        tids = r.get("token_ids")
+                        if tids is not None:
+                            tokens_all += tids.flatten().tolist()
+                        if t:
+                            parts.append(t)
+                        if r.get("eos"):
+                            final = r
+                            done = True
+                    if parts:
+                        text = "".join(parts)
                         text_all += text
                         yield sse({"index": 0, "content": text, "tokens": [], "stop": False})
-                    if r.get("eos"):
-                        final = r
-                        done = True
                 if watch.disconnected:
                     done = True
                     return
@@ -1981,18 +2049,10 @@ def main(args):
 
     args.chunk_size = load_chunk_size(args.chunk_size, args.prefill_chunk_size)
 
-    # -ngl: n-gram table in RAM (implies -ngr) and mlock'ed there. Checked before the load
-    # (RLIMIT_MEMLOCK, free RAM) so a refusal is immediate; the lock itself is applied to the
-    # table NGramEmbedding holds after the load -- no second copy (exllamav3/rocm_py/ngram_lock.py)
+    # -ngl: v1.7.0 model_init.init() handles preflight (RLIMIT_MEMLOCK, free RAM) and mlock()
+    # natively via config.infer_params.ngram_lock -> RowTable.open(..., lock = True).
     if args.ngram_lock:
-        from exllamav3.rocm_py import ngram_lock
         args.ngram_ram = True
-        try:
-            need = ngram_lock.preflight(args.model_dir, args.cache_size)
-        except ngram_lock.NGramLockError as e:
-            print(f" !! {e}", flush = True)
-            sys.exit(2)
-        print(f" -- -ngl: n-gram table {need / 2**30:.1f} GiB will be loaded to RAM and locked", flush = True)
 
     if args.vision:
         load_vision(args)
@@ -2001,12 +2061,15 @@ def main(args):
     (state.model, state.config, state.cache, state.tokenizer,
      state.draft_model, _draft_config, state.draft_cache) = model_init.init(args)
     if args.ngram_lock:
-        try:
-            state.ngram_lock = ngram_lock.lock_model(state.model)
-        except ngram_lock.NGramLockError as e:
-            print(f" !! {e}", flush = True)
-            os._exit(2)          # skip interpreter teardown after a model load (RDNA_NOTES)
-        print(f" -- {ngram_lock.describe(state.ngram_lock)}", flush = True)
+        locked_bytes = 0
+        for m in state.model:
+            for attr in ("table", "scale"):
+                tbl = getattr(m, attr, None)
+                if tbl is not None and getattr(tbl, "_locked", None):
+                    locked_bytes += sum(sz for _, sz in tbl._locked)
+        if locked_bytes > 0:
+            state.ngram_lock = {"bytes_locked": locked_bytes}
+            print(f" -- -ngl: locked {locked_bytes / 2**30:.2f} GiB of n-gram table in RAM", flush = True)
     state.context_length = state.cache.max_num_tokens
     if not args.no_warmup:
         warmup(args)

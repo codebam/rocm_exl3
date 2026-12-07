@@ -73,8 +73,9 @@ void moe_gemm_tile
 
 // Pipelined mainloop (rocm/quant/exl3_moe_inner_rdna.cuh): one expert GEMM of size_m rows in row tiles of
 // 64 / 48 / 32 / 16 (the smallest that covers the rest, capped at 64), sharing each dequantized B
-// fragment across the row blocks. Mixed-K kernels (t_bits == 0) keep the 16-row tile only, so the K
-// switch does not multiply into three row-tile copies. The mainloop takes half-integer rates as the
+// fragment across the row blocks. Mixed-K kernels (t_bits == 0) enable 64 / 32 / 16-row tiling for
+// K = 2 and K = 3 (covering mixed (K_gu=2, K_d=3) and (3, 2) layers) and keep 16-row tiles for other
+// bitrates to limit code size. The mainloop takes half-integer rates as the
 // pseudo width EXL3_HALF_BITS(K) (exl3_gemv_tiles_rdna.cuh); mixed half-integer rates never reach it
 // (the host routes them to the non-pipelined kernel)
 template<int t_bits, int cb, int N_TILE, bool t_half>
@@ -106,18 +107,26 @@ void moe_gemm_rows_pipe
         else
         {
             // Runtime K in half-bit units, integer rates only (see above)
+            tm = 16;
             switch (K)
             {
                 case 2:  moe_pipe::moe_gemm_pipe<1, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
-                case 4:  moe_pipe::moe_gemm_pipe<2, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
-                case 6:  moe_pipe::moe_gemm_pipe<3, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
+                case 4:
+                    if (size_m > 32)      { moe_pipe::moe_gemm_pipe<2, cb, 4, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(64)); tm = 64; }
+                    else if (size_m > 16) { moe_pipe::moe_gemm_pipe<2, cb, 2, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(32)); tm = 32; }
+                    else                  { moe_pipe::moe_gemm_pipe<2, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); }
+                    break;
+                case 6:
+                    if (size_m > 32)      { moe_pipe::moe_gemm_pipe<3, cb, 4, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(64)); tm = 64; }
+                    else if (size_m > 16) { moe_pipe::moe_gemm_pipe<3, cb, 2, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(32)); tm = 32; }
+                    else                  { moe_pipe::moe_gemm_pipe<3, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); }
+                    break;
                 case 8:  moe_pipe::moe_gemm_pipe<4, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
                 case 10: moe_pipe::moe_gemm_pipe<5, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
                 case 12: moe_pipe::moe_gemm_pipe<6, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
                 case 14: moe_pipe::moe_gemm_pipe<7, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
                 case 16: moe_pipe::moe_gemm_pipe<8, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
             }
-            tm = 16;
         }
         in_addr += tm * size_k;
         out_addr += tm * size_n;

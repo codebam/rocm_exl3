@@ -26,12 +26,16 @@ from .utils import autotune
         triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=3),
         triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=3),
     ] + ([
-        # sm_75 (Turing, 64 KB smem): the configs above don't fit at num_stages >= 2, so the
-        # autotuner falls back to the tiny (32,32,w2) tile. These fit and are ~15x faster
-        # (measured 24.6 ms -> 1.4 ms per GDN layer at T=1792 on a 2080 Ti)
+        # 64 KB smem / LDS devices (Turing sm_75, RDNA3 gfx1100): the num_stages=3 large tiles above
+        # exceed 64 KB LDS, so include num_stages=1,2 tiles with 4/8 warps
         triton.Config({'BK': 16, 'BV': 64}, num_warps=8, num_stages=3),
         triton.Config({'BK': 32, 'BV': 64}, num_warps=8, num_stages=3),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=1),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=2),
         triton.Config({'BK': 64, 'BV': 64}, num_warps=8, num_stages=1),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=8, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=1),
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=1),
     ] if not dev.shared_mem('ada') else []),
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,

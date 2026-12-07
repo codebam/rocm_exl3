@@ -249,8 +249,8 @@ void gated_delta_net_fused_op
 template <typename a_log_T>
 __global__ void gated_delta_net_fused_op_2_kernel
 (
-    const float* __restrict__ in_b,             // [B,S,H]
-    const float* __restrict__ in_a,             // [B,S,H]
+    const float* __restrict__ in_b,             // [B,S,H] (row stride b_row_stride)
+    const float* __restrict__ in_a,             // [B,S,H] (row stride a_row_stride)
     const bfloat16* __restrict__ in_dt_bias,    // [H]
     const a_log_T* __restrict__ in_a_log,       // [H]
     bfloat16* __restrict__ out_beta,            // [B,S,H]
@@ -259,19 +259,21 @@ __global__ void gated_delta_net_fused_op_2_kernel
     int S,
     int H,
     int rows_per_block,
-    const float beta_scale
+    const float beta_scale,
+    int64_t b_row_stride,
+    int64_t a_row_stride
 )
 {
     int t = threadIdx.x % H;
     int row = blockIdx.x * rows_per_block + threadIdx.x / H;
     if (row >= B * S) return;
 
-    in_b += row * H + t;
-    in_a += row * H + t;
+    in_b += (size_t) row * b_row_stride + t;
+    in_a += (size_t) row * a_row_stride + t;
     in_dt_bias += t;
     in_a_log += t;
-    out_beta += row * H + t;
-    out_g += row * H + t;
+    out_beta += (size_t) row * H + t;
+    out_g += (size_t) row * H + t;
 
     float beta = _sigmoid_fast_exp(*in_b) * beta_scale;
     float dt_bias = as_float(*in_dt_bias);
@@ -320,6 +322,16 @@ void gated_delta_net_fused_op_2
     size_t H = b.size(2);
 
     TORCH_CHECK(H <= FUSED_OP_2_THREADS, "gated_delta_net_fused_op_2: too many heads");
+    TORCH_CHECK(b.stride(2) == 1 && a.stride(2) == 1,
+                "gated_delta_net_fused_op_2: b and a must be contiguous along the head dim");
+    TORCH_CHECK(dt_bias.is_contiguous() && a_log.is_contiguous() && beta.is_contiguous() && g.is_contiguous(),
+                "gated_delta_net_fused_op_2: dt_bias, a_log, beta and g must be contiguous");
+    int64_t b_row_stride = (S == 1) ? (B > 1 ? b.stride(0) : (int64_t) H) : b.stride(1);
+    int64_t a_row_stride = (S == 1) ? (B > 1 ? a.stride(0) : (int64_t) H) : a.stride(1);
+    TORCH_CHECK(S == 1 || B <= 1 || b.stride(0) == (int64_t) S * b_row_stride,
+                "gated_delta_net_fused_op_2: b must have uniform row stride");
+    TORCH_CHECK(S == 1 || B <= 1 || a.stride(0) == (int64_t) S * a_row_stride,
+                "gated_delta_net_fused_op_2: a must have uniform row stride");
     if (b.numel() == 0) return;     // empty batch, sequence or heads: elementwise no-op
     int rows_per_block = FUSED_OP_2_THREADS / H;
     int threads = rows_per_block * H;
@@ -336,7 +348,9 @@ void gated_delta_net_fused_op_2
         S,                                      \
         H,                                      \
         rows_per_block,                         \
-        beta_scale
+        beta_scale,                             \
+        b_row_stride,                           \
+        a_row_stride
 
     if (a_log_fp32)
         gated_delta_net_fused_op_2_kernel<<<blocks, threads, 0, stream>>>(ARGS(float));
@@ -750,6 +764,7 @@ __device__ __forceinline__ void scan_body_128
     constexpr int V_CHUNK_DIM = HEAD_DIM / V_SPLIT;
     constexpr int BTS = HEAD_DIM / SUBK;
     constexpr size_t HEAD_STATE_SIZE = HEAD_DIM * HEAD_DIM;
+    static_assert(V_SPLIT == 1 || V_SPLIT == 2 || V_SPLIT == 4, "scan_body_128: V_SPLIT must be 1, 2, or 4");
 
     int group = num_v_heads / num_k_heads;
     const bfloat16* mixed_qkv = op.qkv;
@@ -757,29 +772,32 @@ __device__ __forceinline__ void scan_body_128
     const bfloat16* beta = op.beta;
     bfloat16* core_attn_out = op.out;
 
-    int t = threadIdx.x;
-    int bt = threadIdx.y;
-    int lane = t % 32;
-    int warp = t / 32;
-    int head = blockIdx.y;
-    int k_head = head / group;
-    int v_chunk = blockIdx.z;
-    int v_start = v_chunk * V_CHUNK_DIM;
+    // Thread geometry: dim3(V_CHUNK_DIM, SUBK) -> 128 threads (V_SPLIT=4), 256 (V_SPLIT=2), 512 (V_SPLIT=1).
+    // Every thread owns one active v column (zero dead waves), and the first 128 linear threads
+    // (4 full wave32s, no intra-warp divergence, no race-write) load & L2-normalize q/k.
+    const int t = threadIdx.x;
+    const int bt = threadIdx.y;
+    const int tid = bt * V_CHUNK_DIM + t;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int head = blockIdx.y;
+    const int k_head = head / group;
+    const int v_chunk = blockIdx.z;
+    const int v_start = v_chunk * V_CHUNK_DIM;
 
     __shared__ float sh_red[2][HEAD_DIM / 32];
     __shared__ float sh_k[HEAD_DIM];
     __shared__ float sh_q[HEAD_DIM];
     // Per-k-slice partials, reduced in a fixed order by the consumer (see the generic kernel)
-    __shared__ float sh_dot1[SUBK][HEAD_DIM];
-    __shared__ float sh_dot2[SUBK][HEAD_DIM];
+    __shared__ float sh_dot1[SUBK][V_CHUNK_DIM];
+    __shared__ float sh_dot2[SUBK][V_CHUNK_DIM];
     __shared__ float sh_g[CHANNELWISE ? HEAD_DIM : 1];
 
     // Each thread owns one v column over BTS k rows of its head's state and nothing else reads them
     // during the scan, so the slice stays in registers across tokens: read once from read_state,
     // written once to final_state
     float st[BTS];
-    const size_t st_offset = head * HEAD_STATE_SIZE + v_start + t + bt * BTS * HEAD_DIM;
-    if (t < V_CHUNK_DIM)
+    const size_t st_offset = (size_t) head * HEAD_STATE_SIZE + v_start + t + (size_t) bt * BTS * HEAD_DIM;
     {
         const TS* rs = (const TS*) op.read_state + st_offset;
         #pragma unroll
@@ -792,43 +810,41 @@ __device__ __forceinline__ void scan_body_128
         const bfloat16* gl_k = mixed_qkv + (num_k_heads + k_head) * HEAD_DIM;
         const bfloat16* gl_v = mixed_qkv + (2 * num_k_heads * HEAD_DIM) + head * HEAD_DIM + v_start;
 
-        float q = __bfloat162float(gl_q[t]);
-        float k = __bfloat162float(gl_k[t]);
+        float q_val = 0.0f;
+        float k_val = 0.0f;
+        if (tid < HEAD_DIM)
+        {
+            q_val = __bfloat162float(gl_q[tid]);
+            k_val = __bfloat162float(gl_k[tid]);
 
-        float sumq = q * q;
-        float sumk = k * k;
-        #pragma unroll
-        for(int offset = 16; offset > 0; offset /= 2)
-        {
-            sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
-            sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
-        }
-        if (lane == 0)
-        {
-            sh_red[0][warp] = sumq;
-            sh_red[1][warp] = sumk;
+            float sumq = q_val * q_val;
+            float sumk = k_val * k_val;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset /= 2)
+            {
+                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
+                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+            }
+            if (lane == 0)
+            {
+                sh_red[0][warp] = sumq;
+                sh_red[1][warp] = sumk;
+            }
         }
         __syncthreads();
 
-        sumq = lane < HEAD_DIM / 32 ? sh_red[0][lane] : 0.0f;
-        sumk = lane < HEAD_DIM / 32 ? sh_red[1][lane] : 0.0f;
-        #pragma unroll
-        for(int offset = 16; offset > 0; offset /= 2)
+        if (tid < HEAD_DIM)
         {
-            sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
-            sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+            float sumq = (sh_red[0][0] + sh_red[0][2]) + (sh_red[0][1] + sh_red[0][3]);
+            float sumk = (sh_red[1][0] + sh_red[1][2]) + (sh_red[1][1] + sh_red[1][3]);
+
+            sh_q[tid] = q_val * rsqrtf(sumq + 1e-6f);
+            sh_k[tid] = k_val * rsqrtf(sumk + 1e-6f);
+            if constexpr (CHANNELWISE)
+                sh_g[tid] = __expf(g[head * HEAD_DIM + tid]);
         }
-
-        q = q * rsqrtf(sumq + 1e-6f);
-        k = k * rsqrtf(sumk + 1e-6f);
-        sh_k[t] = k;
-        sh_q[t] = q;
-        if constexpr (CHANNELWISE)
-            sh_g[t] = __expf(g[head * HEAD_DIM + t]);
-
         __syncthreads();
 
-        if (t < V_CHUNK_DIM)
         {
             float sum = 0.0f;
             float* sh_k_rd = sh_k + bt * BTS;
@@ -839,23 +855,23 @@ __device__ __forceinline__ void scan_body_128
             {
                 if constexpr (CHANNELWISE)
                     // Decay folded per k-channel: kv_mem reads the decayed state
-                    sum = sum + sh_k_rd[e] * sh_g_rd[e] * st[e];
+                    sum = fmaf(sh_k_rd[e] * sh_g_rd[e], st[e], sum);
                 else
-                    sum = sum + sh_k_rd[e] * st[e];
+                    sum = fmaf(sh_k_rd[e], st[e], sum);
             }
             sh_dot1[bt][t] = sum;
         }
         __syncthreads();
 
-        if (t < V_CHUNK_DIM)
         {
             float g_h = CHANNELWISE ? 1.0f : __expf(g[head]);
             float beta_h = __bfloat162float(beta[head]);
             // CHANNELWISE: sh_dot1 already read the decayed state, no head-wide factor
             float dot1 = 0.0f;
             #pragma unroll
-            for (int s = 0; s < SUBK; ++s) dot1 += sh_dot1[s][t];
+            for (int ks = 0; ks < SUBK; ++ks) dot1 += sh_dot1[ks][t];
             float v = __bfloat162float(gl_v[t]) - dot1 * g_h;
+            const float v_beta = v * beta_h;
             float v_out = 0.0f;
             float* sh_k_rd = sh_k + bt * BTS;
             float* sh_g_rd = sh_g + bt * BTS;
@@ -865,20 +881,20 @@ __device__ __forceinline__ void scan_body_128
             for (int e = 0; e < BTS; ++e)
             {
                 float state = st[e];
-                state = state * (CHANNELWISE ? sh_g_rd[e] : g_h) + sh_k_rd[e] * v * beta_h;
+                state = fmaf(sh_k_rd[e], v_beta, state * (CHANNELWISE ? sh_g_rd[e] : g_h));
                 st[e] = state;
-                v_out = v_out + sh_q_rd[e] * state;
+                v_out = fmaf(sh_q_rd[e], state, v_out);
             }
             sh_dot2[bt][t] = v_out;
         }
         __syncthreads();
 
-        if (t < V_CHUNK_DIM && bt == 0 && core_attn_out)
+        if (bt == 0 && core_attn_out)
         {
             bfloat16* out = core_attn_out + head * HEAD_DIM + v_start;
             float v_out = 0.0f;
             #pragma unroll
-            for (int s = 0; s < SUBK; ++s) v_out += sh_dot2[s][t];
+            for (int ks = 0; ks < SUBK; ++ks) v_out += sh_dot2[ks][t];
             out[t] = __float2bfloat16_rz(v_out * scale);
         }
 
@@ -888,7 +904,7 @@ __device__ __forceinline__ void scan_body_128
         if (core_attn_out) core_attn_out += num_v_heads * HEAD_DIM;
     }
 
-    if (t < V_CHUNK_DIM && op.steps > 0)
+    if (op.steps > 0)
     {
         TS* rs = (TS*) op.final_state + st_offset;
         #pragma unroll
@@ -934,7 +950,7 @@ void cuda_recurrent_gated_delta_rule_kernel
 }
 
 template <int MODE, int V_SPLIT, bool CHANNELWISE, typename TS>
-__global__ __launch_bounds__(128 * SUBK)
+__global__ __launch_bounds__((128 / V_SPLIT) * SUBK)
 void cuda_recurrent_gated_delta_rule_kernel_128
 (
                                                 // k_head_dim = v_head_dim = 128
@@ -991,7 +1007,7 @@ void scan_replay_kernel
 }
 
 template <int V_SPLIT, bool CHANNELWISE, typename TS>
-__global__ __launch_bounds__(128 * SUBK)
+__global__ __launch_bounds__((128 / V_SPLIT) * SUBK)
 void scan_replay_kernel_128
 (
     const ScanReplayJobBatch batch,
@@ -1102,14 +1118,24 @@ void cuda_recurrent_gated_delta_rule_gr
         TORCH_CHECK(slots_in.value().device() == mixed_qkv.device(), "slots_in must be on the same device as mixed_qkv");
     }
 
-    int v_split = (bsz == 1 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
+    const bool fast_128 = (k_head_dim == 128 && v_head_dim == 128);
+    int v_split;
+    if (fast_128)
+    {
+        int total_heads = bsz * num_v_heads;
+        v_split = (total_heads <= 128) ? 4 : ((total_heads <= 256) ? 2 : 1);
+    }
+    else
+    {
+        v_split = (bsz == 1 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
+    }
     TORCH_CHECK(v_head_dim % v_split == 0, "v_head_dim must be divisible by v_split");
 
     // Empty batch, sequence or v heads: no step to take, state untouched
     if (bsz == 0 || seqlen == 0 || num_v_heads == 0 || v_head_dim == 0) return;
 
     dim3 blocks(bsz, num_v_heads, v_split);  // group * num_k_heads
-    dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
+    dim3 threads(fast_128 ? (128 / v_split) : MAX(k_head_dim, v_head_dim / v_split), SUBK);
     int history_stride = recurrent_state.size(1);
 
     float scale = 1.0f / sqrtf(k_head_dim);
@@ -1157,21 +1183,24 @@ void cuda_recurrent_gated_delta_rule_gr
     {
         if (!history)
         {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, true)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, true)
+            if (v_split == 4)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, true)
+            else if (v_split == 2) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 2, true)
+            else                   LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, true)
         }
         else
         {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, true)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, true)
+            if (v_split == 4)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, true)
+            else if (v_split == 2) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 2, true)
+            else                   LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, true)
         }
     }
     else if (!history)
     {
-        if (k_head_dim == 128 && v_head_dim == 128)
+        if (fast_128)
         {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, false)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, false)
+            if (v_split == 4)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, false)
+            else if (v_split == 2) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 2, false)
+            else                   LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, false)
         }
         else if (threads.x <= 128)
         {
@@ -1184,10 +1213,11 @@ void cuda_recurrent_gated_delta_rule_gr
     }
     else
     {
-        if (k_head_dim == 128 && v_head_dim == 128)
+        if (fast_128)
         {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, false)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, false)
+            if (v_split == 4)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, false)
+            else if (v_split == 2) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 2, false)
+            else                   LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, false)
         }
         else if (threads.x <= 128)
         {
@@ -1866,9 +1896,17 @@ void cuda_causal_conv1d_update_gr
     }
     else
     {
-        TORCH_CHECK(!token_major && !dyn.has_value(),
-                    "cuda_causal_conv1d_update: the bf16 form is channel-major, without dynamic taps");
-        TORCH_CHECK_DTYPE(x, kBFloat16);
+        TORCH_CHECK(!dyn.has_value(),
+                    "cuda_causal_conv1d_update: the bf16 form does not support dynamic taps");
+        if (token_major)
+        {
+            TORCH_CHECK(x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf,
+                        "cuda_causal_conv1d_update: token_major bf16 form requires bf16, fp16, or fp32 x");
+        }
+        else
+        {
+            TORCH_CHECK_DTYPE(x, kBFloat16);
+        }
         TORCH_CHECK_DTYPE(conv_state, kBFloat16);
         TORCH_CHECK_DTYPE(weight, kBFloat16);
         TORCH_CHECK_DTYPE_OPT(bias, kBFloat16);
@@ -1947,6 +1985,30 @@ void cuda_causal_conv1d_update_gr
         else              { LAUNCH_CONV_FP(false, false, TA, TB, DYN) }                   \
     }
 
+    // Token-major bf16-state GDN form: reads projection output in place (half, float, or bf16)
+    #define LAUNCH_CONV_TM_TX(ACT, HIST, INCR, TX)                                         \
+    {                                                                                      \
+        auto kernel = &conv1d_update_kernel<ACT, HIST, INCR, TX, bfloat16, bfloat16, bfloat16, true, false>; \
+        kernel<<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(KERNEL_ARGS(TX, bfloat16, bfloat16, bfloat16));    \
+        if (graph)                                                                         \
+        {                                                                                  \
+            graph->record_param((void*) kernel, GP_conv1d_state, 1);                       \
+            graph->record_param((void*) kernel, GP_conv1d_slots, 2);                       \
+            graph->record_param((void*) kernel, GP_end, 0);                                \
+        }                                                                                  \
+    }
+    #define LAUNCH_CONV_TM_MODE(ACT, TX)                                                   \
+    {                                                                                      \
+        if (incremental)  { LAUNCH_CONV_TM_TX(ACT, true, true, TX) }                       \
+        else if (history) { LAUNCH_CONV_TM_TX(ACT, true, false, TX) }                      \
+        else              { LAUNCH_CONV_TM_TX(ACT, false, false, TX) }                     \
+    }
+    #define LAUNCH_CONV_TM(TX)                                                             \
+    {                                                                                      \
+        if (activation)   { LAUNCH_CONV_TM_MODE(true, TX) }                                \
+        else              { LAUNCH_CONV_TM_MODE(false, TX) }                               \
+    }
+
     // Settled step of a long sequence into a separate output: one block per run of tokens
     const char* x_lo = (const char*) x.data_ptr();
     const char* o_lo = (const char*) out.data_ptr();
@@ -1975,6 +2037,12 @@ void cuda_causal_conv1d_update_gr
         else if (out.scalar_type() == at::kFloat)   LAUNCH_CONV_FP_MODE(half, float, false)
         else                                        LAUNCH_CONV_FP_MODE(half, half, false)
     }
+    else if (token_major)
+    {
+        if (x.scalar_type() == at::kHalf)           LAUNCH_CONV_TM(half)
+        else if (x.scalar_type() == at::kFloat)     LAUNCH_CONV_TM(float)
+        else                                        LAUNCH_CONV_TM(bfloat16)
+    }
     else if (activation)
     {
         if (incremental)  LAUNCH_CONV(conv1d_update_kernel<true, true, true>)
@@ -1987,6 +2055,9 @@ void cuda_causal_conv1d_update_gr
         else if (history) LAUNCH_CONV(conv1d_update_kernel<false, true>)
         else              LAUNCH_CONV(conv1d_update_kernel<false, false>)
     }
+    #undef LAUNCH_CONV_TM
+    #undef LAUNCH_CONV_TM_MODE
+    #undef LAUNCH_CONV_TM_TX
     #undef LAUNCH_CONV_FP_MODE
     #undef LAUNCH_CONV_FP
     #undef LAUNCH_CONV
@@ -2189,6 +2260,44 @@ void gated_delta_net_fused_op_3_gr
 
 #define BA_GEMV_WARPS 8
 
+template <bool FUSED_BG = false>
+__device__ __forceinline__ void ba_gemv_store
+(
+    float v,
+    const int col,
+    const size_t out_r,
+    const int n,
+    float* __restrict__ y,
+    const bfloat16* __restrict__ dt_bias,
+    const void* __restrict__ a_log,
+    const bool a_log_bf16,
+    bfloat16* __restrict__ out_beta,
+    float* __restrict__ out_g,
+    const float beta_scale
+)
+{
+    if constexpr (FUSED_BG)
+    {
+        const int H = n >> 1;
+        if (col < H)
+        {
+            out_beta[out_r * H + col] = trunc_bf16(_sigmoid_fast_exp(v) * beta_scale);
+        }
+        else
+        {
+            const int h = col - H;
+            float dt_b = as_float(dt_bias[h]);
+            float al = a_log_bf16 ? as_float(((const bfloat16*) a_log)[h]) : ((const float*) a_log)[h];
+            out_g[out_r * H + h] = -softplus(v + dt_b) * __expf(al);
+        }
+    }
+    else
+    {
+        y[out_r * n + col] = v;
+    }
+}
+
+template <bool FUSED_BG = false>
 __global__ __launch_bounds__(BA_GEMV_WARPS * 32)
 void gdn_ba_gemv_kernel
 (
@@ -2197,7 +2306,13 @@ void gdn_ba_gemv_kernel
     const half* __restrict__ bias,              // [n] or null
     float* __restrict__ y,                      // [rows, n]
     const int k,
-    const int n
+    const int n,
+    const bfloat16* __restrict__ dt_bias = nullptr,
+    const void* __restrict__ a_log = nullptr,
+    const bool a_log_bf16 = false,
+    bfloat16* __restrict__ out_beta = nullptr,
+    float* __restrict__ out_g = nullptr,
+    const float beta_scale = 1.0f
 )
 {
     int warp = threadIdx.x / 32;
@@ -2224,7 +2339,7 @@ void gdn_ba_gemv_kernel
     if (lane == 0)
     {
         if (bias) sum += __half2float(bias[row]);
-        y[(size_t) r * n + row] = sum;
+        ba_gemv_store<FUSED_BG>(sum, row, (size_t) r, n, y, dt_bias, a_log, a_log_bf16, out_beta, out_g, beta_scale);
     }
 }
 
@@ -2253,7 +2368,7 @@ __device__ __forceinline__ float ba_dot8(uint4 a, uint4 b, float acc)
     return acc;
 }
 
-template <int rows>
+template <int rows, bool FUSED_BG = false>
 __global__ __launch_bounds__(BA_GEMV_WARPS * 32)
 void gdn_ba_gemv_rows_kernel
 (
@@ -2262,7 +2377,13 @@ void gdn_ba_gemv_rows_kernel
     const half* __restrict__ bias,              // [n] or null
     float* __restrict__ y,                      // [rows, n]
     const int k,
-    const int n
+    const int n,
+    const bfloat16* __restrict__ dt_bias = nullptr,
+    const void* __restrict__ a_log = nullptr,
+    const bool a_log_bf16 = false,
+    bfloat16* __restrict__ out_beta = nullptr,
+    float* __restrict__ out_g = nullptr,
+    const float beta_scale = 1.0f
 )
 {
     __shared__ float partial[BA_GEMV_WARPS][rows];
@@ -2301,24 +2422,106 @@ void gdn_ba_gemv_rows_kernel
         #pragma unroll
         for (int i = 0; i < BA_GEMV_WARPS; ++i) v += partial[i][r];
         if (bias) v += __half2float(bias[col]);
-        y[(size_t) r * n + col] = v;
+        ba_gemv_store<FUSED_BG>(v, col, (size_t) r, n, y, dt_bias, a_log, a_log_bf16, out_beta, out_g, beta_scale);
     }
 }
 
-template <int r>
-static bool ba_gemv_rows_try(const half* x, const half* w_t, const half* bias, float* y, int rows, int k, int n,
-                             cudaStream_t stream, Graph* graph)
+// Tiled single-launch kernel for rows > BA_GEMV_ROWS_MAX: each blockIdx.y handles up to
+// BA_GEMV_ROWS_MAX rows from a single pass over w_t, keeping x as param 0 for graph patching.
+template <bool FUSED_BG = false>
+__global__ __launch_bounds__(BA_GEMV_WARPS * 32)
+void gdn_ba_gemv_tiled_kernel
+(
+    const half* __restrict__ x,                 // [total_rows, k]
+    const half* __restrict__ w_t,               // [n, k]
+    const half* __restrict__ bias,              // [n] or null
+    float* __restrict__ y,                      // [total_rows, n]
+    const int k,
+    const int n,
+    const int total_rows,
+    const bfloat16* __restrict__ dt_bias = nullptr,
+    const void* __restrict__ a_log = nullptr,
+    const bool a_log_bf16 = false,
+    bfloat16* __restrict__ out_beta = nullptr,
+    float* __restrict__ out_g = nullptr,
+    const float beta_scale = 1.0f
+)
+{
+    __shared__ float partial[BA_GEMV_WARPS][BA_GEMV_ROWS_MAX];
+    const int col = blockIdx.x;
+    const int r0 = blockIdx.y * BA_GEMV_ROWS_MAX;
+    const int rem = total_rows - r0;
+    const int tile_rows = rem < BA_GEMV_ROWS_MAX ? rem : BA_GEMV_ROWS_MAX;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int k8 = k / 8;
+    const uint4* w8 = (const uint4*) (w_t + (size_t) col * k);
+    const uint4* x8 = (const uint4*) (x + (size_t) r0 * k);
+
+    float acc[BA_GEMV_ROWS_MAX];
+    #pragma unroll
+    for (int r = 0; r < BA_GEMV_ROWS_MAX; ++r) acc[r] = 0.0f;
+
+    if (tile_rows == BA_GEMV_ROWS_MAX)
+    {
+        for (int j = threadIdx.x; j < k8; j += BA_GEMV_WARPS * 32)
+        {
+            const uint4 w = w8[j];
+            #pragma unroll
+            for (int r = 0; r < BA_GEMV_ROWS_MAX; ++r) acc[r] = ba_dot8(x8[(size_t) r * k8 + j], w, acc[r]);
+        }
+    }
+    else
+    {
+        for (int j = threadIdx.x; j < k8; j += BA_GEMV_WARPS * 32)
+        {
+            const uint4 w = w8[j];
+            for (int r = 0; r < tile_rows; ++r) acc[r] = ba_dot8(x8[(size_t) r * k8 + j], w, acc[r]);
+        }
+    }
+
+    for (int r = 0; r < tile_rows; ++r)
+    {
+        float v = acc[r];
+        for (int offset = 16; offset > 0; offset >>= 1)
+            v += __shfl_down_sync(0xffffffff, v, offset);
+        if (lane == 0) partial[warp][r] = v;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < tile_rows)
+    {
+        const int r = threadIdx.x;
+        float v = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < BA_GEMV_WARPS; ++i) v += partial[i][r];
+        if (bias) v += __half2float(bias[col]);
+        ba_gemv_store<FUSED_BG>(v, col, (size_t) (r0 + r), n, y, dt_bias, a_log, a_log_bf16, out_beta, out_g, beta_scale);
+    }
+}
+
+template <int r, bool FUSED_BG = false>
+static bool ba_gemv_rows_try
+(
+    const half* x, const half* w_t, const half* bias, float* y, int rows, int k, int n,
+    cudaStream_t stream, Graph* graph,
+    const bfloat16* dt_bias = nullptr, const void* a_log = nullptr, bool a_log_bf16 = false,
+    bfloat16* out_beta = nullptr, float* out_g = nullptr, float beta_scale = 1.0f
+)
 {
     if constexpr (r > BA_GEMV_ROWS_MAX)
         return false;
     else
     {
-        if (rows != r) return ba_gemv_rows_try<r + 1>(x, w_t, bias, y, rows, k, n, stream, graph);
-        gdn_ba_gemv_rows_kernel<r><<<n, BA_GEMV_WARPS * 32, 0, stream>>>(x, w_t, bias, y, k, n);
+        if (rows != r)
+            return ba_gemv_rows_try<r + 1, FUSED_BG>(x, w_t, bias, y, rows, k, n, stream, graph,
+                                                     dt_bias, a_log, a_log_bf16, out_beta, out_g, beta_scale);
+        gdn_ba_gemv_rows_kernel<r, FUSED_BG><<<n, BA_GEMV_WARPS * 32, 0, stream>>>
+            (x, w_t, bias, y, k, n, dt_bias, a_log, a_log_bf16, out_beta, out_g, beta_scale);
         if (graph)
         {
-            graph->record_param((void*) &gdn_ba_gemv_rows_kernel<r>, GP_gdn_ba_x, 0);
-            graph->record_param((void*) &gdn_ba_gemv_rows_kernel<r>, GP_end, 0);
+            graph->record_param((void*) &gdn_ba_gemv_rows_kernel<r, FUSED_BG>, GP_gdn_ba_x, 0);
+            graph->record_param((void*) &gdn_ba_gemv_rows_kernel<r, FUSED_BG>, GP_end, 0);
         }
         return true;
     }
@@ -2357,19 +2560,32 @@ void gdn_ba_gemv_gr
 
     const half* bias_ptr = (const half*) OPTPTR(bias);
 
-    // Decode-sized row counts with 16-byte aligned rows take the single-pass kernel
+    // 16-byte aligned rows: specialized single-pass for <= 16 rows, tiled single-launch for > 16 rows
     const bool vec16 = k % 8 == 0 && (((uintptr_t) x.data_ptr() | (uintptr_t) w_t.data_ptr()) & 15) == 0;
     if (vec16 && rows <= BA_GEMV_ROWS_MAX &&
-        ba_gemv_rows_try<1>((const half*) x.data_ptr(), (const half*) w_t.data_ptr(), bias_ptr, (float*) y.data_ptr(),
-                            rows, k, n, stream, graph))
+        ba_gemv_rows_try<1, false>((const half*) x.data_ptr(), (const half*) w_t.data_ptr(), bias_ptr, (float*) y.data_ptr(),
+                                   rows, k, n, stream, graph))
     {
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
+    if (vec16 && rows > BA_GEMV_ROWS_MAX && CEIL_DIVIDE(rows, BA_GEMV_ROWS_MAX) <= 65535)
+    {
+        dim3 blocks(n, CEIL_DIVIDE(rows, BA_GEMV_ROWS_MAX));
+        gdn_ba_gemv_tiled_kernel<false><<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>
+            ((const half*) x.data_ptr(), (const half*) w_t.data_ptr(), bias_ptr, (float*) y.data_ptr(), k, n, rows);
+        if (graph)
+        {
+            graph->record_param((void*) &gdn_ba_gemv_tiled_kernel<false>, GP_gdn_ba_x, 0);
+            graph->record_param((void*) &gdn_ba_gemv_tiled_kernel<false>, GP_end, 0);
+        }
         cuda_check(cudaPeekAtLastError());
         return;
     }
 
     dim3 blocks(CEIL_DIVIDE(n, BA_GEMV_WARPS), rows);
 
-    gdn_ba_gemv_kernel<<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>
+    gdn_ba_gemv_kernel<false><<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>
     (
         (const half*) x.data_ptr(),
         (const half*) w_t.data_ptr(),
@@ -2380,8 +2596,108 @@ void gdn_ba_gemv_gr
 
     if (graph)
     {
-        graph->record_param((void*) &gdn_ba_gemv_kernel, GP_gdn_ba_x, 0);
-        graph->record_param((void*) &gdn_ba_gemv_kernel, GP_end, 0);
+        graph->record_param((void*) &gdn_ba_gemv_kernel<false>, GP_gdn_ba_x, 0);
+        graph->record_param((void*) &gdn_ba_gemv_kernel<false>, GP_end, 0);
+    }
+
+    cuda_check(cudaPeekAtLastError());
+}
+
+void gdn_ba_gemv_beta_g_gr
+(
+    const at::Tensor& x,            // [rows, k] half
+    const at::Tensor& w_t,          // [2*H, k] half
+    const c10::optional<at::Tensor>& bias,  // [2*H] half
+    const at::Tensor& dt_bias,      // [H] bfloat16
+    const at::Tensor& a_log,        // [H] float or bfloat16
+    at::Tensor& beta,               // [rows, H] bfloat16
+    at::Tensor& g,                  // [rows, H] float
+    const float beta_scale,
+    Graph* graph
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(x, kHalf);
+    TORCH_CHECK_DTYPE(w_t, kHalf);
+    TORCH_CHECK_DTYPE_OPT(bias, kHalf);
+    TORCH_CHECK_DTYPE(dt_bias, kBFloat16);
+    TORCH_CHECK(a_log.dtype() == at::kFloat || a_log.dtype() == at::kBFloat16,
+                "gdn_ba_gemv_beta_g: unsupported a_log dtype");
+    TORCH_CHECK_DTYPE(beta, kBFloat16);
+    TORCH_CHECK_DTYPE(g, kFloat);
+
+    int k = x.size(-1);
+    int n = w_t.size(0);
+    TORCH_CHECK(n % 2 == 0, "gdn_ba_gemv_beta_g: w_t rows must be 2*H");
+    int H = n / 2;
+    int rows = 1;
+    for (int i = 0; i < x.dim() - 1; ++i) rows *= (int) x.size(i);
+    TORCH_CHECK(w_t.dim() == 2 && w_t.size(1) == k, "w_t must be [2*H, k]");
+    TORCH_CHECK(dt_bias.numel() == H && a_log.numel() == H, "gdn_ba_gemv_beta_g: dt_bias and a_log must be [H]");
+    TORCH_CHECK(beta.numel() == (int64_t) rows * H && g.numel() == (int64_t) rows * H,
+                "gdn_ba_gemv_beta_g: beta and g must be [rows, H]");
+    TORCH_CHECK(k % 2 == 0, "k must be even");
+    TORCH_CHECK(x.is_contiguous() && w_t.is_contiguous() && dt_bias.is_contiguous() &&
+                a_log.is_contiguous() && beta.is_contiguous() && g.is_contiguous(),
+                "gdn_ba_gemv_beta_g: tensors must be contiguous");
+    TORCH_CHECK((((uintptr_t) x.data_ptr() | (uintptr_t) w_t.data_ptr()) & 3) == 0,
+                "gdn_ba_gemv_beta_g: x and w_t must be 4-byte aligned (half2 loads)");
+    TORCH_CHECK(!bias.has_value() || bias.value().numel() == n, "gdn_ba_gemv_beta_g: bias must be [2*H]");
+
+    if (rows == 0 || n == 0) return;
+
+    const half* bias_ptr = (const half*) OPTPTR(bias);
+    const bfloat16* dt_bias_ptr = (const bfloat16*) dt_bias.data_ptr();
+    const void* a_log_ptr = a_log.data_ptr();
+    const bool a_log_bf16 = a_log.dtype() == at::kBFloat16;
+    bfloat16* beta_ptr = (bfloat16*) beta.data_ptr();
+    float* g_ptr = (float*) g.data_ptr();
+
+    const bool vec16 = k % 8 == 0 && (((uintptr_t) x.data_ptr() | (uintptr_t) w_t.data_ptr()) & 15) == 0;
+    if (vec16 && rows <= BA_GEMV_ROWS_MAX &&
+        ba_gemv_rows_try<1, true>((const half*) x.data_ptr(), (const half*) w_t.data_ptr(), bias_ptr, nullptr,
+                                  rows, k, n, stream, graph,
+                                  dt_bias_ptr, a_log_ptr, a_log_bf16, beta_ptr, g_ptr, beta_scale))
+    {
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
+    if (vec16 && rows > BA_GEMV_ROWS_MAX && CEIL_DIVIDE(rows, BA_GEMV_ROWS_MAX) <= 65535)
+    {
+        dim3 blocks(n, CEIL_DIVIDE(rows, BA_GEMV_ROWS_MAX));
+        gdn_ba_gemv_tiled_kernel<true><<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>
+            ((const half*) x.data_ptr(), (const half*) w_t.data_ptr(), bias_ptr, nullptr, k, n, rows,
+             dt_bias_ptr, a_log_ptr, a_log_bf16, beta_ptr, g_ptr, beta_scale);
+        if (graph)
+        {
+            graph->record_param((void*) &gdn_ba_gemv_tiled_kernel<true>, GP_gdn_ba_x, 0);
+            graph->record_param((void*) &gdn_ba_gemv_tiled_kernel<true>, GP_end, 0);
+        }
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
+
+    dim3 blocks(CEIL_DIVIDE(n, BA_GEMV_WARPS), rows);
+    gdn_ba_gemv_kernel<true><<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>
+    (
+        (const half*) x.data_ptr(),
+        (const half*) w_t.data_ptr(),
+        bias_ptr,
+        nullptr,
+        k, n,
+        dt_bias_ptr,
+        a_log_ptr,
+        a_log_bf16,
+        beta_ptr,
+        g_ptr,
+        beta_scale
+    );
+    if (graph)
+    {
+        graph->record_param((void*) &gdn_ba_gemv_kernel<true>, GP_gdn_ba_x, 0);
+        graph->record_param((void*) &gdn_ba_gemv_kernel<true>, GP_end, 0);
     }
 
     cuda_check(cudaPeekAtLastError());
@@ -2677,11 +2993,8 @@ void batched_scan_replay
                 "batched_scan_replay: channelwise decay (KDA) requires 128x128 head dims");
     bool mamba2 = kind == 1;
     bool channelwise = kind == 2;
+    const bool fast_128 = (!mamba2 && k_head_dim == 128 && v_head_dim == 128);
     float scale = 1.0f / sqrtf(k_head_dim);
-    // One job per block.x; the batch rows of a single sequence replay serially per layer, so the
-    // v-split that keeps bsz = 1 passes occupied applies here as well
-    int v_split = (!mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
-    dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
 
     for (size_t base = 0; base < jobs.size(); base += REPLAY_MAX_JOBS)
     {
@@ -2696,6 +3009,11 @@ void batched_scan_replay
             TORCH_CHECK(batch.jobs[i].base != batch.jobs[i].scratch, "batched_scan_replay: base and scratch rows must differ");
             TORCH_CHECK(!mamba2 || batch.jobs[i].D, "batched_scan_replay: Mamba2 jobs need D");
         }
+        // One job per block.x: only split V when total head blocks across this batch are < 128
+        int v_split = fast_128
+            ? ((n * num_v_heads < 128) ? 4 : 1)
+            : ((!mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1);
+        dim3 threads(fast_128 ? (128 / v_split) : MAX(k_head_dim, v_head_dim / v_split), SUBK);
         dim3 blocks(n, num_v_heads, v_split);
 
         #define LAUNCH_REPLAY(...)                                                                                          \

@@ -454,12 +454,19 @@ class BCAttn:
             n_q_heads = qh, n_kv_heads = kvh, head_dim = hd, HD_PAD = hd_pad, V_DIM = self.v_head_dim,
             BLOCK_ROWS = block_rows, ROWS_SUB = rows_sub, D_SUB = d_sub,
         )
-        if self.per_query:
-            # A full output gate is applied by this kernel (BC_Attention skips its elementwise launch on the
-            # same condition). gate is gate_a[1] at byte offset R * qh * hd * 2
+        fuse_gate = self.gate_mode in (2, 3)
+        if self.per_query or fuse_gate:
+            # A full or interleaved output gate is applied directly by the combine kernel
+            # (BC_Attention skips its elementwise mul_sigmoid_ launch). For gate_mode == 2,
+            # gate is gate_a[1] at byte offset R * qh * hd * 2; for gate_mode == 3, gate_b.
+            combine_kernel = _paged_attn_decode_combine_kernel_pq
             gate_t = "*fp16:16" if (qh * hd) % 8 == 0 else "*fp16"
             sig_c = sig_c | {"SINK_ROWS": "constexpr", "gate": gate_t, "HAS_GATE": "constexpr"}
-            consts_c = consts_c | dict(HAS_SINKS = True, SINK_ROWS = True, HAS_GATE = self.gate_mode == 2)
+            consts_c = consts_c | dict(
+                HAS_SINKS = True if self.per_query else (self.sinks is not None),
+                SINK_ROWS = bool(self.per_query),
+                HAS_GATE = fuse_gate,
+            )
         k_combine = _compile_kernel(dev, combine_kernel, sig_c, consts_c, 4, 1, pointer_range_32 = ROCM)
         k_combine.grid_y = (block_rows // rows_sub) * (hd_pad // d_sub)
 
@@ -486,7 +493,7 @@ class BCAttn:
             # Full gate: one (2, R, n) buffer; q is its first slice so the fused q+g mgemm can
             # write both halves in one pass
             gate_a = g_tensor_cache.get(dev, (2, R, qh * hd), torch.half, "bca_qg")
-            if self.per_query and (qh * hd) % 8 == 0:
+            if (qh * hd) % 8 == 0:
                 assert gate_a[1].data_ptr() % 16 == 0, "BC_Attention: gate slice must be 16-byte aligned"
             q = gate_a[0].view(bsz, q_len, qh, hd)
         else:
@@ -567,7 +574,8 @@ class BCAttn:
         programs = rows * self.num_kv_heads * h_blocks
         block_n = 32
         target = 2 * _get_sm_count(self.device)
-        splits = max(1, min(target // programs, -(-k_pad // (1 * block_n)), 128))
+        min_tiles = 2
+        splits = max(1, min(target // programs, -(-k_pad // (min_tiles * block_n)), 128))
         per_split = -(-k_pad // splits)
         split_len = -(-per_split // block_n) * block_n
         return k_pad, kp_pool, block_h, h_blocks, programs, block_n, splits, split_len
@@ -580,13 +588,17 @@ class BCAttn:
     def _configure_qsa(self, bsz: int, q_len: int, regime: int):
         import triton
         from .mla_triton import _mla_plane_update_kernel
-        from .dsa_triton import _dsa_indexer_fewq_kernel, _dsa_pool_expand_kernel
+        from .dsa_triton import _dsa_indexer_fewq_kernel, _dsa_indexer_fewq_mq_kernel, _dsa_pool_expand_kernel
         from .qsa_triton import (
             _qsa_stage_kernel,
             _qsa_pool_update_kernel,
             _qsa_sparse_split_kernel,
         )
-        from .triton_paged import _paged_attn_decode_combine_kernel, combine_subtiles
+        from .triton_paged import (
+            _paged_attn_decode_combine_kernel,
+            _paged_attn_decode_combine_kernel_pq,
+            combine_subtiles,
+        )
 
         dev = self.device
         idx = self.qsa_idx
@@ -647,19 +659,36 @@ class BCAttn:
             pool_idx = sbuf("bca_qsa_pool_idx", R, kp_pool, dtype = torch.int32)
             indices = sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
 
-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
-                {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
-                 "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
-                 "T": "i32", "R": "i32", "q_pos0": "i32",
-                 "bound_max": "i32", "block_table": "*i32:16", "num_pages_per_row": "i32"}
-                | {n: "constexpr" for n in (
-                    "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
-                    "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
-                dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
-                     S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                     BLOCK_N = 128, SEQ = q_len, MULTIROW = 0, EPP = PAGE_SIZE // cr,
-                     DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
-            fewq_gy = s_max // 128
+            epp = PAGE_SIZE // cr
+            fewq_bn = epp if (0 < epp < 128 and 128 % epp == 0 and epp >= 32) else 128
+            fewq_gy = s_max // fewq_bn
+            fewq_rt_sig = {
+                "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
+                "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
+                "T": "i32", "R": "i32", "q_pos0": "i32",
+                "bound_max": "i32", "block_table": "*i32:16", "num_pages_per_row": "i32",
+            }
+            use_mq = (q_len == 1) or (2 <= q_len <= 8 and _is_pow2(Hi) and q_len * Hi <= 32)
+            if use_mq:
+                m_pad = max(16, 1 << (q_len * Hi - 1).bit_length())
+                r_max = 1 if q_len == 1 else (m_pad // Hi)
+                k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_mq_kernel,
+                    fewq_rt_sig | {n: "constexpr" for n in (
+                        "H_i", "R_MAX", "M_PAD", "D_i", "S_stride", "compress_rate", "scale",
+                        "BLOCK_N", "EPP", "UNIFORM_W", "DEBUG_BOUNDS", "DEBUG_PAGES")},
+                    dict(H_i = Hi, R_MAX = r_max, M_PAD = m_pad, D_i = Di,
+                         S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
+                         BLOCK_N = fewq_bn, EPP = epp, UNIFORM_W = 1,
+                         DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
+            else:
+                k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
+                    fewq_rt_sig | {n: "constexpr" for n in (
+                        "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
+                        "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
+                    dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
+                         S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
+                         BLOCK_N = fewq_bn, SEQ = q_len, MULTIROW = 0, EPP = epp,
+                         DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
 
             k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
                 {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": "i32"}
@@ -686,20 +715,28 @@ class BCAttn:
                 _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
-            k_sp_combine = _compile_kernel(dev, _paged_attn_decode_combine_kernel,
-                {"partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
-                 "num_splits": "i32", "sinks": "*fp32"}
-                | {n: "constexpr" for n in (
-                    "QCV", "HAS_SINKS", "q_len", "n_q_heads", "n_kv_heads", "head_dim", "HD_PAD", "V_DIM",
-                    "BLOCK_ROWS", "ROWS_SUB", "D_SUB")},
-                # q_len 1: the sparse gather treats every query row as a batch (programs =
-                # R * kv_heads * h_blocks), so the combine's output row is the batch index
-                # alone -- compiling the true q_len here would scatter row r to row r * q_len
-                dict(QCV = self.v_bits, HAS_SINKS = False, q_len = 1,
-                     n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
-                     head_dim = self.head_dim, HD_PAD = self.head_dim, V_DIM = self.v_head_dim,
-                     BLOCK_ROWS = block_h, ROWS_SUB = sp_rows_sub, D_SUB = sp_d_sub),
-                4, 1, pointer_range_32 = ROCM)
+            fuse_gate = self.gate_mode in (2, 3)
+            sp_combine_fn = _paged_attn_decode_combine_kernel_pq if fuse_gate else _paged_attn_decode_combine_kernel
+            sig_sc = {
+                "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
+                "num_splits": "i32", "sinks": "*fp32",
+            } | {n: "constexpr" for n in (
+                "QCV", "HAS_SINKS", "q_len", "n_q_heads", "n_kv_heads", "head_dim", "HD_PAD", "V_DIM",
+                "BLOCK_ROWS", "ROWS_SUB", "D_SUB")}
+            # q_len 1: the sparse gather treats every query row as a batch (programs =
+            # R * kv_heads * h_blocks), so the combine's output row is the batch index
+            # alone -- compiling the true q_len here would scatter row r to row r * q_len
+            consts_sc = dict(
+                QCV = self.v_bits, HAS_SINKS = False, q_len = 1,
+                n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
+                head_dim = self.head_dim, HD_PAD = self.head_dim, V_DIM = self.v_head_dim,
+                BLOCK_ROWS = block_h, ROWS_SUB = sp_rows_sub, D_SUB = sp_d_sub,
+            )
+            if fuse_gate:
+                gate_t = "*fp16:16" if (self.num_q_heads * self.head_dim) % 8 == 0 else "*fp16"
+                sig_sc = sig_sc | {"SINK_ROWS": "constexpr", "gate": gate_t, "HAS_GATE": "constexpr"}
+                consts_sc = consts_sc | dict(SINK_ROWS = False, HAS_GATE = True)
+            k_sp_combine = _compile_kernel(dev, sp_combine_fn, sig_sc, consts_sc, 4, 1, pointer_range_32 = ROCM)
             k_sp_combine.grid_y = (block_h // sp_rows_sub) * (self.head_dim // sp_d_sub)
 
         self.bc.configure_slot_qsa(

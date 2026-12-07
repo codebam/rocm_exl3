@@ -342,6 +342,7 @@ class Generator:
 
         # Pinned staging buffer for batched token readback in iterate_gen
         self.sample_pinned = None
+        self.draft_conf_pinned = None
         self.staging_buffers = {}
         self.stage_arenas = {}
         self.stage_devices = None
@@ -928,6 +929,7 @@ class Generator:
             self.cpu_page_cache = None
             self.pagetable.cpu_tier = None
         self.sample_pinned = None
+        self.draft_conf_pinned = None
         self.staging_buffers = {}
         self.stage_arenas = {}
         self.draft_input_ids_pinned = None
@@ -1411,13 +1413,27 @@ class Generator:
                         return None
                 break
             if cal is not None and draft_conf is not None:
-                c = draft_conf.float().cpu()
-                conf_cols.append(c)
-                est = [cal.estimate(v) for v in c.view(-1).tolist()]
-                reach = est if reach is None else [r * e for r, e in zip(reach, est)]
-                if idx + 1 < window and max(reach) < cal.confidence:
-                    window = idx + 1
-                    break
+                if idx + 1 < window:
+                    c = draft_conf.float().cpu()
+                    conf_cols.append(c)
+                    est = [cal.estimate(v) for v in c.view(-1).tolist()]
+                    reach = est if reach is None else [r * e for r, e in zip(reach, est)]
+                    if max(reach) < cal.confidence:
+                        window = idx + 1
+                        break
+                else:
+                    # Final draft step: early-stop cannot trigger, so avoid a redundant sync;
+                    # the synchronous draft_ids_pinned copy below completes both D2H transfers.
+                    if self.draft_conf_pinned is None or self.draft_conf_pinned.shape[0] < batch_size:
+                        self.draft_conf_pinned = torch.empty(
+                            (max(batch_size, self.max_batch_size), 1),
+                            dtype = torch.float,
+                            pin_memory = True,
+                        )
+                    c_dst = self.draft_conf_pinned[:batch_size, :1]
+                    same_dev = draft_conf.is_cuda and draft_conf.device == draft_cols[-1].device
+                    c_dst.copy_(draft_conf.float().view(batch_size, 1), non_blocking = same_dev)
+                    conf_cols.append(c_dst)
         self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
 
         if conf_cols and len(conf_cols) == window:
@@ -2052,6 +2068,8 @@ class Generator:
                 job_logits = batch_logits[a:b, :, :]
                 accepted_length = 1
                 rejected = 0
+                draft_row = draft_tokens[j].tolist() if draft_tokens is not None else None
+                sampled_token_i = None
 
                 # Positions within a job are independent when no per-position constraint advances between
                 # them: no active filter (masks are rebuilt per accepted position), no sampling past IDs
@@ -2083,6 +2101,7 @@ class Generator:
                         next_prob,
                         results,
                     )
+                    sampled_token_i = sampled_token.item()
 
                     # Requeue. Requeueing is only supported for single-sequence jobs because the replacement job
                     # uses the full sequence generated so far as its next prompt. Unconsumed draft positions must
@@ -2127,9 +2146,9 @@ class Generator:
                     # checkpoint mark. For speculative decoding, consume additional logits only while the
                     # sampled target token matches the draft token. A recurrent checkpoint boundary also stops
                     # draft acceptance so state can be stashed at an exact page boundary.
-                    if draft_tokens is not None and i < batch_logits.shape[1] - 1:
+                    if draft_tokens is not None and i < W - 1:
                         cp_boundary = batch_states is not None and job.is_stash_boundary()
-                        if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
+                        if draft_row[i] != sampled_token_i or cp_boundary:
                             rejected = reject_remainder(job, j, i, batch_states)
                             break
 
@@ -2177,7 +2196,8 @@ class Generator:
                         ))
 
                 # The last sampled token leads the next forward
-                self.model.prefetch_tokens([sampled_token.item()])
+                if sampled_token_i is not None:
+                    self.model.prefetch_tokens([sampled_token_i])
 
                 accepted_lengths.append(accepted_length)
                 j += 1
@@ -2195,19 +2215,19 @@ class Generator:
             for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a_idx == b_idx: continue
                 accepted_length = accepted_lengths[row]
-                conf = st["conf"][row]
-                ids_full = st["ids"][row]
+                conf_list = st["conf"][row].tolist()
+                ids_list = st["ids"][row].tolist()
                 row += 1
                 if id(job) in rewound_jobs:
                     continue
                 a = accepted_length - 1
                 for i in range(a):
-                    cal.add_label(conf[i].item(), True)
-                if a < conf.shape[-1]:
+                    cal.add_label(conf_list[i], True)
+                if a < len(conf_list):
                     seq = job.sequences[0]
                     n = len(seq.sequence_ids)
                     tail = seq.sequence_ids.torch_slice(n - 1, n).item()
-                    cal.add_label(conf[a].item(), ids_full[a].item() == tail)
+                    cal.add_label(conf_list[a], ids_list[a] == tail)
             cal.decay_step()
 
         # Settle a recurrent drafter's speculative pass: it consumed the round's input token and every
@@ -2251,6 +2271,7 @@ class Generator:
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
         if self.mtp_draft:
             target_hidden = p_export_states[-1]
+            refresh_groups: dict[int, list[tuple[int, int]]] = {}
             accepted_idx = 0
             for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a_idx == b_idx:
@@ -2264,19 +2285,10 @@ class Generator:
                 if id(job) in rewound_jobs:
                     continue
 
-                # Position K was drafted from the last target state already. Replace accepted
-                # speculative positions K+1..K+A-1 with the corresponding target-state inputs.
+                # Position K was drafted from the last target state already. Group accepted
+                # speculative positions K+1..K+A-1 by length so matching jobs refresh in one prefill.
                 if accepted_length > 1:
-                    self.draft_model.prefill(
-                        batch_ids[a_idx:b_idx, 1:accepted_length],
-                        {
-                            "attn_mode": "flash_attn",
-                            "block_table": block_index[a_idx:b_idx],
-                            "cache": self.draft_cache,
-                            "cache_seqlens": p_cache_seqlens[a_idx:b_idx] + 1,
-                            "target_hidden": target_hidden[a_idx:b_idx, :accepted_length - 1, :],
-                        },
-                    )
+                    refresh_groups.setdefault(accepted_length, []).append((a_idx, b_idx))
 
                 # The next unprocessed token is paired with the preceding target hidden state, and with
                 # anything else the drafter had the target export for that position
@@ -2286,6 +2298,29 @@ class Generator:
                 job.mtp_last_aux = [
                     s[a_idx:b_idx, accepted_length - 1:accepted_length].clone() for s in p_export_states[:-1]
                 ]
+
+            for accepted_length, spans in refresh_groups.items():
+                if len(spans) == 1 or all(spans[k][1] == spans[k + 1][0] for k in range(len(spans) - 1)):
+                    a0, b1 = spans[0][0], spans[-1][1]
+                    g_ids = batch_ids[a0:b1, 1:accepted_length]
+                    g_bt = block_index[a0:b1]
+                    g_cs = p_cache_seqlens[a0:b1] + 1
+                    g_th = target_hidden[a0:b1, :accepted_length - 1, :]
+                else:
+                    g_ids = torch.cat([batch_ids[a:b, 1:accepted_length] for a, b in spans], dim = 0)
+                    g_bt = torch.cat([block_index[a:b] for a, b in spans], dim = 0)
+                    g_cs = torch.cat([p_cache_seqlens[a:b] for a, b in spans], dim = 0) + 1
+                    g_th = torch.cat([target_hidden[a:b, :accepted_length - 1, :] for a, b in spans], dim = 0)
+                self.draft_model.prefill(
+                    g_ids,
+                    {
+                        "attn_mode": "flash_attn",
+                        "block_table": g_bt,
+                        "cache": self.draft_cache,
+                        "cache_seqlens": g_cs,
+                        "target_hidden": g_th,
+                    },
+                )
 
         # Release pages for completed jobs. Finished and requeued jobs no longer need their active page references.
         # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached

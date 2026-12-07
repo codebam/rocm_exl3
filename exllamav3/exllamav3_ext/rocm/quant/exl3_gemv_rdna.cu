@@ -39,6 +39,7 @@
 #include "exl3_mgemv_rdna.cuh"
 #include "exl3_gemv_multirow_rdna.cuh"
 
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 
@@ -53,49 +54,62 @@ static void exl3_gemv_graph_prewarm(int device);
 // one process can toggle it.
 static int exl3_gemv_env_mode()
 {
-    const char* env = std::getenv("EXL3_GEMV");
-    if (!env) return 1;
-    return atoi(env);
+    static const int mode = []
+    {
+        const char* env = std::getenv("EXL3_GEMV");
+        return env ? atoi(env) : 1;
+    }();
+    return mode;
 }
 
 // EXL3_GEMV_SPLITK = 0 pins the single-warp kernel for every shape -- the A/B
-// switch for the in-block split-K form. Re-read per call, like EXL3_GEMV.
+// switch for the in-block split-K form. Cached once per process.
 bool exl3_gemv_splitk_enabled()
 {
-    const char* env = std::getenv("EXL3_GEMV_SPLITK");
-    if (!env) return true;
-    return atoi(env) != 0;
+    static const bool on = []
+    {
+        const char* env = std::getenv("EXL3_GEMV_SPLITK");
+        return !env || atoi(env) != 0;
+    }();
+    return on;
 }
 
-// EXL3_GEMV_LDS = 1 pins the LDS dot-tile core in every GEMV form -- the A/B
-// and kill switch for the barrier-free core (exl3_gemv_dot_tile_direct).
-// Re-read per call; graph captures bake the value read at capture time.
 // EXL3_GEMV_FUSE_OUT=0 keeps the fused dot kernels' epilogue to the plain
 // store and launches the separate output-rotation (and, multi-matrix,
-// reduction) kernels. Re-read per call; shared with exl3_mgemv_rdna.cu.
+// reduction) kernels. Cached once per process; shared with exl3_mgemv_rdna.cu.
 bool exl3_gemv_fuse_out_enabled()
 {
-    const char* env = std::getenv("EXL3_GEMV_FUSE_OUT");
-    if (!env) return true;
-    return atoi(env) != 0;
+    static const bool on = []
+    {
+        const char* env = std::getenv("EXL3_GEMV_FUSE_OUT");
+        return !env || atoi(env) != 0;
+    }();
+    return on;
 }
 
 bool exl3_gemv_lds_core()
 {
-    const char* env = std::getenv("EXL3_GEMV_LDS");
-    if (!env) return false;
-    return atoi(env) != 0;
+    static const bool on = []
+    {
+        const char* env = std::getenv("EXL3_GEMV_LDS");
+        return env && atoi(env) != 0;
+    }();
+    return on;
 }
 
 // EXL3_ROCM_GEMV_TILES=0 selects the barrier-free direct core (bit-identical
 // outputs, one n-tile per wave); EXL3_GEMV_LDS=1 still pins the LDS core over
-// both. Re-read per call.
+// both. Cached once per process.
 int exl3_gemv_core_mode()
 {
-    if (exl3_gemv_lds_core()) return EXL3_GEMV_CORE_LDS;
-    const char* env = std::getenv("EXL3_ROCM_GEMV_TILES");
-    if (env && atoi(env) == 0) return EXL3_GEMV_CORE_DIRECT;
-    return EXL3_GEMV_CORE_TILES;
+    static const int mode = []
+    {
+        if (exl3_gemv_lds_core()) return EXL3_GEMV_CORE_LDS;
+        const char* env = std::getenv("EXL3_ROCM_GEMV_TILES");
+        if (env && atoi(env) == 0) return EXL3_GEMV_CORE_DIRECT;
+        return EXL3_GEMV_CORE_TILES;
+    }();
+    return mode;
 }
 
 // N-tiles per wave (see exl3_gemv_kernel_rdna.cuh): 2 on every RDNA part, but
@@ -106,12 +120,13 @@ int exl3_gemv_core_mode()
 int exl3_gemv_tiles_tpb(int core, int device, int n_tiles, int bszm, int warps)
 {
     if (core != EXL3_GEMV_CORE_TILES) return 1;
-    const char* env = std::getenv("EXL3_GEMV_TILES_T");
-    if (env)
+    static const int env_override = []
     {
-        int v = atoi(env);
-        return v >= 2 ? EXL3_GEMV_TILES_TMAX : 1;
-    }
+        const char* env = std::getenv("EXL3_GEMV_TILES_T");
+        if (!env) return 0;
+        return atoi(env) >= 2 ? EXL3_GEMV_TILES_TMAX : 1;
+    }();
+    if (env_override) return env_override;
     static int mpc[64] = {};
     int sms = 20;
     if (device >= 0 && device < 64)
@@ -188,16 +203,30 @@ static int exl3_gemv_rdna_warps(int n_tiles, int k_blocks)
 // just n_tiles).
 // EXL3_GEMV_SPLITK_WARPS forces one count everywhere; re-read per call, baked
 // at graph capture like the other switches.
+int exl3_gemv_splitk_warps_override()
+{
+    static const int w = []
+    {
+        const char* env = std::getenv("EXL3_GEMV_SPLITK_WARPS");
+        if (!env) return 0;
+        int v = atoi(env);
+        return (v == 4 || v == 8 || v == 16) ? v : 0;
+    }();
+    return w;
+}
+
 int exl3_gemv_splitk_warps(int k_tiles, int n_tiles, int bszm)
 {
-    const char* env = std::getenv("EXL3_GEMV_SPLITK_WARPS");
-    if (env)
-    {
-        int w = atoi(env);
-        if (w == 4 || w == 8 || w == 16) return w;
-    }
+    int ov = exl3_gemv_splitk_warps_override();
+    if (ov) return ov;
     int blocks = n_tiles * (bszm > 0 ? bszm : 1);
-    if (k_tiles <= 128) return 4;
+    if (k_tiles < 128) return 4;
+    if (k_tiles == 128)
+    {
+        if (blocks <= 128) return 16;
+        if (blocks <= 256) return 8;
+        return 4;
+    }
     if (blocks >= 1024) return 4;
     if (blocks < 128 || k_tiles >= 1024) return 16;
     return 8;
@@ -256,20 +285,20 @@ static void exl3_gemv_rdna_launch
     // everywhere (A/B switch).
     bool splitk = exl3_gemv_splitk_enabled() && n_tiles <= EXL3_GEMV_SPLITK_MAX_TILES;
 
+    const int lds_core = exl3_gemv_core_mode();
+
     int warps_per_block = exl3_gemv_rdna_warps(n_tiles, k_blocks);
     int num_blocks = (n_tiles + warps_per_block - 1) / warps_per_block;
 
     // Single source for the LDS figure -- see exl3_gemv_kernel_rdna.cuh
-    size_t shared_mem_size = exl3_gemv_smem_bytes(warps_per_block);
+    size_t shared_mem_size = exl3_gemv_smem_bytes(warps_per_block, lds_core);
 
     if (splitk)
     {
         warps_per_block = exl3_gemv_splitk_warps(k_blocks, n_tiles, 1);
         num_blocks = n_tiles;
-        shared_mem_size = exl3_gemv_smem_bytes_splitk(warps_per_block);
+        shared_mem_size = exl3_gemv_smem_bytes_splitk(warps_per_block, lds_core);
     }
-
-    const int lds_core = exl3_gemv_core_mode();
 
     #define LAUNCH_GEMV_WAVES_K(bits_val, codebook, warps, kernel_name) \
         if (c_fp32) { \
@@ -530,9 +559,12 @@ void exl3_gemv
 
 static bool exl3_gemv_graph_enabled()
 {
-    const char* env = std::getenv("EXL3_GEMV_GRAPH");
-    if (!env) return true;
-    return atoi(env) != 0;
+    static const bool on = []
+    {
+        const char* env = std::getenv("EXL3_GEMV_GRAPH");
+        return !env || atoi(env) != 0;
+    }();
+    return on;
 }
 
 // allow_alloc must be false while a graph is capturing: hipMalloc synchronizes
@@ -544,27 +576,29 @@ static bool exl3_gemv_graph_enabled()
 static Exl3GemvGraphParams* exl3_gemv_graph_param_block(int device, bool allow_alloc)
 {
     static std::mutex mtx;
-    static Exl3GemvGraphParams* blocks[64] = {};
+    static std::atomic<Exl3GemvGraphParams*> blocks[64] = {};
     if (device < 0 || device >= 64) return nullptr;
+    if (Exl3GemvGraphParams* cached = blocks[device].load(std::memory_order_acquire))
+        return cached;
+    if (!allow_alloc) return nullptr;
     std::lock_guard<std::mutex> lock(mtx);
-    if (!blocks[device] && allow_alloc)
+    if (Exl3GemvGraphParams* cached = blocks[device].load(std::memory_order_relaxed))
+        return cached;
+    void* p = nullptr;
+    if (cudaMalloc(&p, sizeof(Exl3GemvGraphParams)) != cudaSuccess)
     {
-        void* p = nullptr;
-        if (cudaMalloc(&p, sizeof(Exl3GemvGraphParams)) != cudaSuccess)
-        {
-            (void) cudaGetLastError();
-            return nullptr;
-        }
-        // The fused epilogue's arrival counters must start at zero
-        if (cudaMemset(p, 0, sizeof(Exl3GemvGraphParams)) != cudaSuccess)
-        {
-            (void) cudaGetLastError();
-            cudaFree(p);
-            return nullptr;
-        }
-        blocks[device] = (Exl3GemvGraphParams*) p;
+        (void) cudaGetLastError();
+        return nullptr;
     }
-    return blocks[device];
+    // The fused epilogue's arrival counters must start at zero
+    if (cudaMemset(p, 0, sizeof(Exl3GemvGraphParams)) != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+        cudaFree(p);
+        return nullptr;
+    }
+    blocks[device].store((Exl3GemvGraphParams*) p, std::memory_order_release);
+    return (Exl3GemvGraphParams*) p;
 }
 
 static void exl3_gemv_graph_prewarm(int device)
@@ -621,11 +655,17 @@ void exl3_gemv_graph_dot_kernel
 
     extern __shared__ char shared_mem[];
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
-    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    half* sh_a = (half*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    half* my_sh_b = nullptr;
+    uint16_t* my_sh_b_quant = nullptr;
+    half* sh_a = (half*) shared_mem;
+    if (core == EXL3_GEMV_CORE_LDS)
+    {
+        half* sh_b_dq = (half*) shared_mem;
+        uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+        sh_a = (half*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+        my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+        my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    }
 
     exl3_gemv_rotate_in<WARPS_PER_BLOCK>(A, suh, sh_a, size_k, warp_id, lane);
     __syncthreads();
@@ -688,12 +728,18 @@ void exl3_gemv_graph_dot_kernel_splitk
 
     extern __shared__ char shared_mem[];
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
-    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+    half* my_sh_b = nullptr;
+    uint16_t* my_sh_b_quant = nullptr;
+    float* sh_red = (float*) shared_mem;
+    if (core == EXL3_GEMV_CORE_LDS)
+    {
+        half* sh_b_dq = (half*) shared_mem;
+        uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+        sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+        my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+        my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    }
     half* sh_a = (half*) (sh_red + WARPS_PER_BLOCK * 16 * EXL3_GEMV_TILES_TMAX);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
 
     exl3_gemv_rotate_in<WARPS_PER_BLOCK>(A, suh, sh_a, size_k, warp_id, lane);
     __syncthreads();
@@ -823,9 +869,8 @@ bool exl3_gemv_graph_try_launch
             warps_per_block = exl3_gemv_splitk_warps(k_blocks, n_tiles, 1);
             num_blocks = n_tiles;
         }
-        size_t smem = exl3_gemv_smem_bytes_fused(warps_per_block, splitk, size_k);
-
         const int lds_core = exl3_gemv_core_mode();
+        size_t smem = exl3_gemv_smem_bytes_fused(warps_per_block, splitk, size_k, lds_core);
 
         #define LAUNCH_GGEMV_WAVES_K(bits_val, codebook, warps, kernel_name) \
             if (c_fp32) { \

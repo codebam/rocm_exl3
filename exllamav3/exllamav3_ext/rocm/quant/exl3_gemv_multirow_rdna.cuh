@@ -106,5 +106,6 @@ void exl3_rocm_moe_decode
     int64_t cb_gu,
     int64_t K_d,
     int64_t cb_d,
-    double act_limit
+    double act_limit,
+    const c10::optional<at::Tensor>& out_final = c10::nullopt
 );

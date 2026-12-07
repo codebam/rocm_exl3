@@ -4,6 +4,7 @@ import torch
 from ...util.device_copy import to_device
 from ...model.config import Config
 from ...modules import Module, Linear, RMSNorm
+from ...ext import exllamav3_ext as ext
 from ...util.tensor import get_for_device, to2
 from ...model.model_tp_fn import mp_model_forward_embedding
 
@@ -91,9 +92,12 @@ class Qwen4ExpMTPInputLayer(Module):
     @override
     def load(self, device: torch.device, **kwargs):
         super().load(device, **kwargs)
-        w = self.config.stc.get_tensor(f"{self.key}.pre_fc_norm_hidden.weight", device, no_defer = True)
+        w = self.config.stc.get_tensor(
+            f"{self.key}.pre_fc_norm_hidden.weight", device, allow_bf16 = True, no_defer = True
+        )
         self.norm_hidden_w_raw = w
-        self.norm_hidden_w = (w.float() + 1.0).view(self.hc_mult, self.hidden_size).contiguous()
+        self.norm_hidden_w = (w if w.dtype in (torch.half, torch.bfloat16) else w.half()) \
+            .view(self.hc_mult, self.hidden_size).contiguous()
 
     @override
     def unload(self):
@@ -146,10 +150,24 @@ class Qwen4ExpMTPInputLayer(Module):
             f"Qwen4Exp MTP token/state shape mismatch: {tuple(x.shape)} vs {tuple(target_hidden.shape)}"
         bsz, seq = x.shape
         y = get_for_device(params, "target_hidden", self.device)
-        stack = y.view(bsz, seq, self.hc_mult, self.hidden_size).float()
-        normed = stack * torch.rsqrt(stack.pow(2).mean(-1, keepdim = True) + self.rms_eps) \
-            * self.norm_hidden_w
-        h = self.fc_hidden.forward(normed.half().contiguous(), params)         # (b, s, H, D)
+        y_2d = y.reshape(-1, self.hidden_size)
+        if not y_2d.is_contiguous():
+            y_2d = y_2d.contiguous()
+        if y_2d.dtype not in (torch.half, torch.float):
+            y_2d = y_2d.float()
+        normed_2d = torch.empty_like(y_2d, dtype = torch.half)
+        ext.rms_norm(
+            y_2d,
+            self.norm_hidden_w,
+            normed_2d,
+            self.rms_eps,
+            1.0,
+            1.0,
+            False,
+            False,
+            self.hc_mult,
+        )
+        h = self.fc_hidden.forward(normed_2d.view(bsz, seq, self.hc_mult, self.hidden_size), params)  # (b, s, H, D)
 
         # Token embedding via the attached model (in the TP output worker when the target is TP)
         if not self.attached_model().loaded_tp:

@@ -136,6 +136,12 @@ struct BC_GatedDeltaNetSplit
     bool qkvz_mcg = false;
     bool qkvz_mul1 = false;
     at::Tensor qkvz_size_n, qkvz_n_stride, qkvz_had_src, qkvz_carrier;
+#if defined(USE_ROCM)
+    // Un-sliced 2-matrix list-mode tables for merging qkv_proj + z_proj via exl3_mgemm_gr
+    // (exl3_mgemv_multirow_try_launch / exl3_mgemv_try_launch on RDNA when R <= 8)
+    at::Tensor qkvz_list_trellis, qkvz_list_suh, qkvz_list_svh, qkvz_list_size_n;
+    int qkvz_list_n_div = 0;
+#endif
     void set_qkvz_bundle
     (
         at::Tensor ptrs_trellis,
@@ -183,6 +189,10 @@ struct BC_GatedDeltaNetSplit
         // like each projection's own input
         at::Tensor qkv_xh, z_xh, o_xh;
         at::Tensor qkvz_c_ptrs, qkvz_xh;   // sliced qkv+z bundle: per-slice output pointers, (2, R, hidden) scratch
+#if defined(USE_ROCM)
+        at::Tensor qkvz_list_c_ptrs, qkvz_list_xh;
+        bool use_qkvz_list = false;
+#endif
 
         // State-buffer geometry baked into this slot's captured graph (scalar kernel args can't
         // be patched): set on the slot's first eager run, checked before every replay
