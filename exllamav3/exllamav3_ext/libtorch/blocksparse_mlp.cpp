@@ -160,9 +160,10 @@ void BC_BlockSparseMLP::run_bszN_routed
 }
 
 #if defined(USE_ROCM)
-// RDNA route of run_bszN: four launches through exl3_rocm_moe_decode into out_d2, then the shared expert (its
-// own multi-row graph, merged through the sigmoid gate when there is one, as the fused kernels do) and the copy
-// into out_bszn. Returns false, having launched nothing, when the call is outside the op's bounds
+// RDNA route of run_bszN: three launches through exl3_rocm_moe_decode (gate|up epilogue fuses had_act) into out_d2
+// or out_bszn directly, then the shared expert (its own multi-row graph, merged through the sigmoid gate when there
+// is one, as the fused kernels do) and the copy into out_bszn if not direct. Returns false, having launched nothing,
+// when the call is outside the op's bounds
 bool BC_BlockSparseMLP::run_bszN_rdna
 (
     const at::Tensor& y,

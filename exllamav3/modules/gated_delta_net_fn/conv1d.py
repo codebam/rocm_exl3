@@ -77,6 +77,105 @@ def _causal_conv1d_tm_stream_k4_kernel(
 
 
 @triton.jit(do_not_specialize = ["seq_len"])
+def _causal_conv1d_tm_k4_split_l2norm_kernel(
+    x,
+    conv_state,
+    slots,
+    weight,
+    bias,
+    q_out,
+    k_out,
+    v_out,
+    seq_len,
+    num_k_heads: tl.constexpr,
+    num_v_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    state_size: tl.constexpr,
+    has_bias: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    """Fused streaming register-shift depthwise conv1d (K=4) + SiLU + Q/K/V split + Q/K L2-norm
+    for token-major (bsz, seq, 2*Nk*H + Nv*H) prefill. Writes contiguous (bsz, seq, Nk, H)
+    L2-normalized q and k (eps=1e-6) and contiguous (bsz, seq, Nv, H) v directly."""
+    pid_b = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_s = tl.program_id(2)
+
+    s0 = pid_s * BLOCK_S
+    s1 = tl.minimum(s0 + BLOCK_S, seq_len)
+    if s0 >= s1:
+        return
+
+    k_dim = num_k_heads * head_dim
+    v_dim = num_v_heads * head_dim
+    dim = 2 * k_dim + v_dim
+
+    offs_d = tl.arange(0, BLOCK_H)
+    mask_d = offs_d < head_dim
+    offs_c = pid_h * head_dim + offs_d
+
+    w_base = weight + offs_c * 4
+    w0 = tl.load(w_base + 0, mask = mask_d, other = 0.0).to(tl.float32)
+    w1 = tl.load(w_base + 1, mask = mask_d, other = 0.0).to(tl.float32)
+    w2 = tl.load(w_base + 2, mask = mask_d, other = 0.0).to(tl.float32)
+    w3 = tl.load(w_base + 3, mask = mask_d, other = 0.0).to(tl.float32)
+    if has_bias:
+        b = tl.load(bias + offs_c, mask = mask_d, other = 0.0).to(tl.float32)
+    else:
+        b = tl.zeros((BLOCK_H,), dtype = tl.float32)
+
+    b64 = pid_b.to(tl.int64)
+    x_b = x + b64 * seq_len * dim + offs_c
+
+    if pid_s == 0:
+        slot = tl.load(slots + pid_b)
+        st_b = conv_state + (slot.to(tl.int64) * dim + offs_c) * state_size
+        v0 = tl.load(st_b + 1, mask = mask_d, other = 0.0).to(tl.float32)
+        v1 = tl.load(st_b + 2, mask = mask_d, other = 0.0).to(tl.float32)
+        v2 = tl.load(st_b + 3, mask = mask_d, other = 0.0).to(tl.float32)
+    else:
+        v0 = tl.load(x_b + (s0 - 3).to(tl.int64) * dim, mask = mask_d, other = 0.0).to(tl.float32)
+        v1 = tl.load(x_b + (s0 - 2).to(tl.int64) * dim, mask = mask_d, other = 0.0).to(tl.float32)
+        v2 = tl.load(x_b + (s0 - 1).to(tl.int64) * dim, mask = mask_d, other = 0.0).to(tl.float32)
+
+    if pid_h < num_k_heads:
+        q_b = q_out + b64 * seq_len * k_dim + pid_h.to(tl.int64) * head_dim + offs_d
+        for s in range(s0, s1):
+            v3 = tl.load(x_b + s.to(tl.int64) * dim, mask = mask_d, other = 0.0).to(tl.float32)
+            acc = v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3 + b
+            acc = acc * tl.sigmoid(acc)
+            rstd = 1.0 / tl.sqrt(tl.sum(acc * acc) + 1e-6)
+            tl.store(q_b + s.to(tl.int64) * k_dim, (acc * rstd).to(q_out.dtype.element_ty), mask = mask_d)
+            v0 = v1
+            v1 = v2
+            v2 = v3
+    elif pid_h < 2 * num_k_heads:
+        k_h = (pid_h - num_k_heads).to(tl.int64)
+        k_b = k_out + b64 * seq_len * k_dim + k_h * head_dim + offs_d
+        for s in range(s0, s1):
+            v3 = tl.load(x_b + s.to(tl.int64) * dim, mask = mask_d, other = 0.0).to(tl.float32)
+            acc = v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3 + b
+            acc = acc * tl.sigmoid(acc)
+            rstd = 1.0 / tl.sqrt(tl.sum(acc * acc) + 1e-6)
+            tl.store(k_b + s.to(tl.int64) * k_dim, (acc * rstd).to(k_out.dtype.element_ty), mask = mask_d)
+            v0 = v1
+            v1 = v2
+            v2 = v3
+    else:
+        v_h = (pid_h - 2 * num_k_heads).to(tl.int64)
+        v_b = v_out + b64 * seq_len * v_dim + v_h * head_dim + offs_d
+        for s in range(s0, s1):
+            v3 = tl.load(x_b + s.to(tl.int64) * dim, mask = mask_d, other = 0.0).to(tl.float32)
+            acc = v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3 + b
+            acc = acc * tl.sigmoid(acc)
+            tl.store(v_b + s.to(tl.int64) * v_dim, acc.to(v_out.dtype.element_ty), mask = mask_d)
+            v0 = v1
+            v1 = v2
+            v2 = v3
+
+
+@triton.jit(do_not_specialize = ["seq_len"])
 def _causal_conv1d_update_slotted_kernel(
     x,
     conv_state,
@@ -589,3 +688,85 @@ def causal_conv1d_update(
     )
 
     return mixed_qkv
+
+
+def causal_conv1d_update_split_l2norm(
+    mixed_qkv: torch.Tensor,
+    conv_state: torch.Tensor | None,
+    recurrent_slots: torch.Tensor | None,
+    conv1d_weight: torch.Tensor,
+    conv1d_bias: torch.Tensor | None,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_dim: int,
+    history: bool = False,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused token-major K=4 depthwise causal conv1d + SiLU + Q/K/V split + Q/K L2-norm (eps=1e-6).
+    Eliminates 3 strided .contiguous() copies and 2 separate l2norm_fwd kernels during GDN/KDA prefill."""
+    bsz, seq_len, dim = mixed_qkv.shape
+    assert mixed_qkv.is_cuda and mixed_qkv.is_contiguous() and conv1d_weight.is_contiguous()
+    assert conv1d_weight.shape == (dim, 4)
+    assert dim == (2 * num_k_heads + num_v_heads) * head_dim
+
+    if conv_state is None:
+        assert not history
+        conv_state = torch.zeros((bsz, dim, 4), dtype = torch.bfloat16, device = mixed_qkv.device)
+        recurrent_slots = buffered_arange(bsz, mixed_qkv.device)
+        dummy_slots = True
+    else:
+        assert conv_state.is_contiguous() and conv_state.dim() == 3 and conv_state.size(1) == dim
+        dummy_slots = False
+
+    state_size = conv_state.shape[-1]
+    assert state_size >= 4
+
+    q_out = torch.empty((bsz, seq_len, num_k_heads, head_dim), dtype = out_dtype, device = mixed_qkv.device)
+    k_out = torch.empty((bsz, seq_len, num_k_heads, head_dim), dtype = out_dtype, device = mixed_qkv.device)
+    v_out = torch.empty((bsz, seq_len, num_v_heads, head_dim), dtype = out_dtype, device = mixed_qkv.device)
+
+    block_h = triton.next_power_of_2(head_dim)
+    block_s = 64
+    n_heads = 2 * num_k_heads + num_v_heads
+    n_s = triton.cdiv(seq_len, block_s)
+    num_warps = 2 if block_h <= 64 else 4
+
+    with torch.cuda.device(mixed_qkv.device):
+        _causal_conv1d_tm_k4_split_l2norm_kernel[(bsz, n_heads, n_s)](
+            mixed_qkv,
+            conv_state,
+            recurrent_slots,
+            conv1d_weight,
+            conv1d_bias if conv1d_bias is not None else conv1d_weight,
+            q_out,
+            k_out,
+            v_out,
+            seq_len,
+            num_k_heads = num_k_heads,
+            num_v_heads = num_v_heads,
+            head_dim = head_dim,
+            state_size = state_size,
+            has_bias = conv1d_bias is not None,
+            BLOCK_H = block_h,
+            BLOCK_S = block_s,
+            num_warps = num_warps,
+        )
+        if not dummy_slots:
+            block_state = triton.next_power_of_2(state_size)
+            state_bd = 64
+            _causal_conv1d_update_slotted_state_kernel[(bsz, triton.cdiv(dim, state_bd))](
+                mixed_qkv,
+                conv_state,
+                recurrent_slots,
+                dim,
+                seq_len,
+                state_size,
+                4,
+                history,
+                True,
+                BLOCK_D = state_bd,
+                BLOCK_STATE = block_state,
+                num_warps = 4,
+            )
+
+    return q_out, k_out, v_out

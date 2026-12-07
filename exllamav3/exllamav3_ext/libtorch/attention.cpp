@@ -221,6 +221,69 @@ void BC_Attention::set_qsa
     qsa_cr = _compress_ratio;
     qsa_raw_plane = std::move(_raw_plane);
     qsa_pool_plane = std::move(_pool_plane);
+
+#if defined(USE_ROCM)
+    // Bundle k_proj + v_proj + index_qk_proj into one 3-matrix list-mode exl3_mgemm on ROCm
+    // (saves 2 launches/layer on RDNA multirow GEMV for R <= 8)
+    kv_qsa_bundled = false;
+    if (!use_k_as_v && k_proj && v_proj && qsa_qk_proj &&
+        !k_proj->bias && !v_proj->bias && !qsa_qk_proj->bias &&
+        k_proj->K == v_proj->K && k_proj->K == qsa_qk_proj->K &&
+        k_proj->mcg == v_proj->mcg && k_proj->mcg == qsa_qk_proj->mcg &&
+        k_proj->mul1 == v_proj->mul1 && k_proj->mul1 == qsa_qk_proj->mul1 &&
+        k_proj->trellis.device() == v_proj->trellis.device() &&
+        k_proj->trellis.device() == qsa_qk_proj->trellis.device() &&
+        k_proj->suh.numel() > 0 && v_proj->suh.numel() > 0 && qsa_qk_proj->suh.numel() > 0 &&
+        k_proj->svh.numel() > 0 && v_proj->svh.numel() > 0 && qsa_qk_proj->svh.numel() > 0 &&
+        k_proj->trellis.dim() == 3 && v_proj->trellis.dim() == 3 && qsa_qk_proj->trellis.dim() == 3 &&
+        k_proj->trellis.size(0) == v_proj->trellis.size(0) &&
+        k_proj->trellis.size(0) == qsa_qk_proj->trellis.size(0) &&
+        k_proj->trellis.size(2) == v_proj->trellis.size(2) &&
+        k_proj->trellis.size(2) == qsa_qk_proj->trellis.size(2))
+    {
+        const int k_in = (int) k_proj->trellis.size(0) * 16;
+        const int n_k  = (int) k_proj->trellis.size(1) * 16;
+        const int n_v  = (int) v_proj->trellis.size(1) * 16;
+        const int n_qk = (int) qsa_qk_proj->trellis.size(1) * 16;
+        const int n_kv_exp = num_kv_heads * head_dim;
+        const int n_qk_exp = (qsa_n_heads + 1) * qsa_head_dim;
+        if (k_in == hidden_size_padded && k_in % 128 == 0 &&
+            n_k == n_kv_exp && n_v == n_kv_exp && n_qk == n_qk_exp &&
+            n_k % 128 == 0 && n_v % 128 == 0 && n_qk % 128 == 0)
+        {
+            auto dev = k_proj->trellis.device();
+            const int n_max = MAX(MAX(n_k, n_v), n_qk);
+            const int n_div = std::gcd(std::gcd(n_k, n_v), n_qk);
+            std::vector<int64_t> p_trellis = {
+                (int64_t) k_proj->trellis.data_ptr(),
+                (int64_t) v_proj->trellis.data_ptr(),
+                (int64_t) qsa_qk_proj->trellis.data_ptr(),
+            };
+            std::vector<int64_t> p_suh = {
+                (int64_t) k_proj->suh.data_ptr(),
+                (int64_t) v_proj->suh.data_ptr(),
+                (int64_t) qsa_qk_proj->suh.data_ptr(),
+            };
+            std::vector<int64_t> p_svh = {
+                (int64_t) k_proj->svh.data_ptr(),
+                (int64_t) v_proj->svh.data_ptr(),
+                (int64_t) qsa_qk_proj->svh.data_ptr(),
+            };
+            std::vector<int> ns = { n_k, n_v, n_qk };
+            kv_qsa_ptrs_trellis = at::tensor(p_trellis, at::TensorOptions().dtype(at::kLong)).to(dev);
+            kv_qsa_ptrs_suh = at::tensor(p_suh, at::TensorOptions().dtype(at::kLong)).to(dev);
+            kv_qsa_ptrs_svh = at::tensor(p_svh, at::TensorOptions().dtype(at::kLong)).to(dev);
+            kv_qsa_size_n = at::tensor(ns, at::TensorOptions().dtype(at::kInt)).to(dev);
+            kv_qsa_carrier = at::empty({1, 1, 1}, at::TensorOptions().dtype(at::kHalf).device(dev))
+                                 .expand({3, MAX_BSZ * MAX_QLEN, n_max});
+            kv_qsa_K = k_proj->K;
+            kv_qsa_mcg = k_proj->mcg;
+            kv_qsa_mul1 = k_proj->mul1;
+            kv_qsa_n_div = n_div == n_max ? 0 : n_div;
+            kv_qsa_bundled = true;
+        }
+    }
+#endif
 }
 
 void BC_Attention::set_head_clip
@@ -466,7 +529,8 @@ void BC_Attention::configure_slot_qsa
     TORCH_CHECK(qsa, "BC_Attention: configure_slot_qsa without set_qsa");
     Slot& s = slot(bsz, q_len, regime);
     TORCH_CHECK(s.configured, "BC_Attention: configure_slot before configure_slot_qsa");
-    TORCH_CHECK(k_stage && k_raw_append && k_pool_update, "BC_Attention: QSA plane kernels missing");
+    s.qsa_stage_fused = (k_raw_append == nullptr);
+    TORCH_CHECK(k_stage && k_pool_update && (s.qsa_stage_fused || k_raw_append), "BC_Attention: QSA plane kernels missing");
 
     s.qsa_qk = std::move(qk);
     s.qsa_q = std::move(q);
@@ -477,18 +541,42 @@ void BC_Attention::configure_slot_qsa
     s.k_qsa_raw_append = k_raw_append;
     s.k_qsa_pool_update = k_pool_update;
 
+#if defined(USE_ROCM)
+    if (kv_qsa_bundled)
+    {
+        int R = bsz * q_len;
+        at::Tensor kv2 = s.kv.view({2, R, num_kv_heads * head_dim});
+        std::vector<int64_t> c_ptrs = {
+            (int64_t) kv2.select(0, 0).data_ptr(),
+            (int64_t) kv2.select(0, 1).data_ptr(),
+            (int64_t) s.qsa_qk.data_ptr(),
+        };
+        s.kv_qsa_c_ptrs = at::tensor(c_ptrs, at::TensorOptions().dtype(at::kLong)).to(s.q.device());
+    }
+#endif
+
     if (regime == 1)
     {
-        // Sparse slots are single-job (bsz 1) but cover q_len 1..MAX_QLEN: every query row has
-        // its own index list, scored/expanded with per-row causal bounds (SEQ constexpr), and
-        // the gather kernel treats rows as its batch axis with a shared block-table row
-        TORCH_CHECK(bsz == 1 && q_len <= MAX_QLEN, "BC_Attention: QSA sparse slots are single-job");
-        TORCH_CHECK(wts && scores && pool_idx && indices && k_fewq && k_expand &&
-                    k_split && k_combine, "BC_Attention: QSA sparse statics/kernels missing");
+        // Sparse slots cover single-job (bsz == 1) and batched MULTIROW (bsz > 1) for q_len
+        // 1..MAX_QLEN: every query row has its own pool selection, scored with per-row causal
+        // bounds, and gathered directly from pool_idx (or expanded token indices when k_expand
+        // is provided)
+        TORCH_CHECK(bsz >= 1 && bsz <= MAX_BSZ && q_len <= MAX_QLEN, "BC_Attention: QSA sparse slot shape out of range");
+        s.qsa_from_pools = (k_expand == nullptr);
+        TORCH_CHECK(wts && scores && pool_idx && k_fewq && k_split && k_combine &&
+                    (s.qsa_from_pools || (indices && k_expand)),
+                    "BC_Attention: QSA sparse statics/kernels missing");
+        TORCH_CHECK(bsz == 1 || (s.qsa_stage_fused && s.qsa_from_pools),
+                    "BC_Attention: batched QSA sparse slots require fused stage and FROM_POOLS split");
         s.qsa_wts = wts.value();
         s.qsa_scores = scores.value();
         s.qsa_pool_idx = pool_idx.value();
-        s.qsa_indices = indices.value();
+        if (indices) s.qsa_indices = indices.value();
+        if (bsz > 1)
+            s.qsa_t_pool = at::empty({MAX(bsz, 4)}, at::TensorOptions().dtype(at::kInt).device(s.q.device()));
+        s.qsa_k_len = s.qsa_from_pools
+            ? (CEIL_DIVIDE(qsa_topk * qsa_cr + qsa_cr - 1, 32) * 32)
+            : (int) s.qsa_indices.size(1);
         s.k_qsa_fewq = k_fewq;
         s.k_qsa_expand = k_expand;
         s.k_qsa_split = k_split;
@@ -627,6 +715,12 @@ void BC_Attention::run_gr
     at::Tensor xh_q = xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs});
     bool use_qg_mgemm = gate_mode == 2 && qg_ptrs_trellis.has_value() && R <= 32;
     bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && (!split_in || stacked_in);
+#if defined(USE_ROCM)
+    const bool use_kv_qsa = kv_qsa_bundled && !use_qkv && !split_in && !use_k_as_v
+                            && R <= 8 && xh.numel() >= (int64_t) 3 * R * hs;
+#else
+    const bool use_kv_qsa = false;
+#endif
     if (use_qkv)
     {
         // Q, K, V (and a quantized full gate) as one sliced mgemm; the K/V section below is
@@ -725,6 +819,17 @@ void BC_Attention::run_gr
                 (size_t) R * num_kv_heads * head_dim * sizeof(half),
                 cudaMemcpyDeviceToDevice, stream
             ));
+    }
+    else if (use_kv_qsa)
+    {
+#if defined(USE_ROCM)
+        at::Tensor x3 = x2.view({1, R, hs});
+        at::Tensor xh_3 = xh_flat.narrow(0, 0, (int64_t) 3 * R * hs).view({3, R, hs});
+        at::Tensor carrier = kv_qsa_carrier.narrow(1, 0, R);
+        exl3_mgemm_gr(x3, kv_qsa_ptrs_trellis, carrier, kv_qsa_ptrs_suh, xh_3, kv_qsa_ptrs_svh,
+                      c10::nullopt, c10::nullopt, kv_qsa_K, -1, kv_qsa_mcg, kv_qsa_mul1, -1, -1, 0, graph,
+                      1, kv_qsa_size_n, s.kv_qsa_c_ptrs, c10::nullopt, c10::nullopt, 0, kv_qsa_n_div);
+#endif
     }
     else if (use_mgemm)
     {
@@ -856,43 +961,96 @@ void BC_Attention::run_gr
     }
 
     // QSA indexer planes (both regimes, so the selection has complete history once it
-    // activates): fused q/raw-key projection, staging split + per-head q norm, raw-key plane
-    // append and the pooled keys touched by this append
+    // activates): fused q/raw-key projection (bundled with K/V on ROCm when eligible),
+    // staging split + per-head q norm/rope + raw-key plane append, and touched pooled keys
     if (qsa)
     {
-        exl3_gemm_gr(x2, qsa_qk_proj->trellis, s.qsa_qk, qsa_qk_proj->suh,
-                     xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs}),
-                     qsa_qk_proj->svh, -1, qsa_qk_proj->mcg, qsa_qk_proj->mul1, 0, graph);
+        if (!use_kv_qsa)
+            exl3_gemm_gr(x2, qsa_qk_proj->trellis, s.qsa_qk, qsa_qk_proj->suh,
+                         xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs}),
+                         qsa_qk_proj->svh, -1, qsa_qk_proj->mcg, qsa_qk_proj->mul1, 0, graph);
+        if (s.qsa_stage_fused)
         {
+            void* ivf_ptr = inv_freq_override ? (void*) inv_freq_override.value().data_ptr()
+                            : (inv_freq ? (void*) inv_freq.value().data_ptr() : (void*) s.qsa_q.data_ptr());
+            int qsa_pos_mode = positions ? 1 : (position_ids ? 2 : 0);
+            void* pos_ptr = positions ? (void*) positions.value().data_ptr() : (void*) cache_seqlens.data_ptr();
+            void* pid_ptr = position_ids ? (void*) position_ids.value().data_ptr() : (void*) cache_seqlens.data_ptr();
+            void* t_pool_ptr = (regime == 1 && bsz > 1) ? (void*) s.qsa_t_pool.data_ptr() : (void*) s.qsa_q.data_ptr();
             std::vector<void*> args =
             {
                 (void*) s.qsa_qk.data_ptr(),
                 (void*) qsa_q_norm_w.data_ptr(),
                 (void*) s.qsa_q.data_ptr(),
-                (void*) s.qsa_kraw.data_ptr(),
-                (void*) (intptr_t) R,
-            };
-            s.k_qsa_stage->launch(R, qsa_n_heads + 1, 1, args, stream);
-        }
-        {
-            std::vector<void*> args =
-            {
-                (void*) s.qsa_kraw.data_ptr(),
                 (void*) qsa_raw_plane.data_ptr(),
                 (void*) block_table.data_ptr(),
                 (void*) cache_seqlens.data_ptr(),
+                ivf_ptr,
+                pos_ptr,
+                pid_ptr,
+                t_pool_ptr,
                 (void*) (intptr_t) (int) block_table.size(1),
-                (void*) (intptr_t) q_len,
+                (void*) (uintptr_t) (uint32_t) (int) position,
+                (void*) (intptr_t) qsa_pos_mode,
             };
-            s.k_qsa_raw_append->launch(R, 1, 1, args, stream);
+            int stage_gy = (regime == 1) ? (qsa_n_heads + 1) : 1;
+            s.k_qsa_stage->launch(R, stage_gy, 1, args, stream);
             if (graph)
             {
-                graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_block_table, 2);
-                graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_seqlens, 3);
-                graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_num_pages, 4, 4);
-                graph->record_param(s.k_qsa_raw_append->handle(), GP_end, 0);
+                graph->record_param(s.k_qsa_stage->handle(), GP_attn_block_table, 4);
+                graph->record_param(s.k_qsa_stage->handle(), GP_attn_seqlens, 5);
+                if (regime == 1)
+                {
+                    graph->record_param(s.k_qsa_stage->handle(), GP_rope_inv_freq, 6);
+                    graph->record_param(s.k_qsa_stage->handle(), GP_rope_positions, 7);
+                    graph->record_param(s.k_qsa_stage->handle(), GP_rope_position_ids, 8);
+                }
+                graph->record_param(s.k_qsa_stage->handle(), GP_attn_num_pages, 10, 4);
+                if (regime == 1)
+                {
+                    graph->record_param(s.k_qsa_stage->handle(), GP_rope_position, 11, 4);
+                    graph->record_param(s.k_qsa_stage->handle(), GP_rope_pid_stride, 12, 4);
+                }
+                graph->record_param(s.k_qsa_stage->handle(), GP_end, 0);
             }
         }
+        else
+        {
+            {
+                std::vector<void*> args =
+                {
+                    (void*) s.qsa_qk.data_ptr(),
+                    (void*) qsa_q_norm_w.data_ptr(),
+                    (void*) s.qsa_q.data_ptr(),
+                    (void*) s.qsa_kraw.data_ptr(),
+                    (void*) (intptr_t) R,
+                };
+                s.k_qsa_stage->launch(R, qsa_n_heads + 1, 1, args, stream);
+            }
+            {
+                std::vector<void*> args =
+                {
+                    (void*) s.qsa_kraw.data_ptr(),
+                    (void*) qsa_raw_plane.data_ptr(),
+                    (void*) block_table.data_ptr(),
+                    (void*) cache_seqlens.data_ptr(),
+                    (void*) (intptr_t) (int) block_table.size(1),
+                    (void*) (intptr_t) q_len,
+                };
+                s.k_qsa_raw_append->launch(R, 1, 1, args, stream);
+                if (graph)
+                {
+                    graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_block_table, 2);
+                    graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_seqlens, 3);
+                    graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_num_pages, 4, 4);
+                    graph->record_param(s.k_qsa_raw_append->handle(), GP_end, 0);
+                }
+            }
+        }
+        // Single-token eager decode: skip pool rebuild when the new token does not finish a
+        // compressed block (incomplete pools are never scored; the completing token reads all
+        // cr raw keys from qsa_raw_plane)
+        if (graph || bsz > 1 || q_len > 1 || (t_total % qsa_cr == 0))
         {
             std::vector<void*> args =
             {
@@ -919,11 +1077,12 @@ void BC_Attention::run_gr
 
     if (qsa && regime == 1)
     {
-        // Sparse regime (bsz == 1, q_len == 1): rope the indexer queries, score the pooled
-        // plane (uniform head weights), select top-k blocks, expand to token indices plus the
-        // query's tail block, and gather-attend. The index list is a slot static; causality
-        // lives entirely in the selection
+        // Sparse regime (bsz >= 1, q_len 1..MAX_QLEN): score the pooled plane (uniform head
+        // weights), select top-k blocks, and gather-attend directly from pool_idx (or via
+        // expanded token indices when !s.qsa_from_pools). Causality lives in the selection
+        const bool multirow = bsz > 1;
         int64_t t_scan = t_total / qsa_cr;
+        if (!s.qsa_stage_fused)
         {
             c10::optional<at::Tensor> no_k = {};
             c10::optional<at::Tensor> no_ko = {};
@@ -940,33 +1099,52 @@ void BC_Attention::run_gr
                 (void*) s.qsa_wts.data_ptr(),
                 (void*) qsa_pool_plane.data_ptr(),
                 (void*) s.qsa_scores.data_ptr(),
-                (void*) (uintptr_t) (uint32_t) (int) t_scan,
+                multirow ? (void*) s.qsa_t_pool.data_ptr() : (void*) (uintptr_t) (uint32_t) (int) t_scan,
                 (void*) (uintptr_t) (uint32_t) R,
-                (void*) (uintptr_t) (uint32_t) (int) position,
-                (void*) (uintptr_t) (uint32_t) (int) t_scan,
+                multirow ? (void*) cache_seqlens.data_ptr() : (void*) (uintptr_t) (uint32_t) (int) position,
+                multirow ? (void*) s.qsa_t_pool.data_ptr() : (void*) (uintptr_t) (uint32_t) (int) t_scan,
                 (void*) block_table.data_ptr(),
-                (void*) (uintptr_t) (uint32_t) 0,
+                (void*) (uintptr_t) (uint32_t) (multirow ? (int) block_table.size(1) : 0),
             };
             int gx = s.qsa_fewq_mq ? 1 : R;
             int gy = graph ? s.qsa_fewq_gy : MIN(s.qsa_fewq_gy, MAX(1, CEIL_DIVIDE((int) t_scan, s.qsa_fewq_bn)));
             s.k_qsa_fewq->launch(gx, gy, 1, args, stream);
             if (graph)
             {
-                graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_T, 4, 4);
-                graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_qpos, 6, 4);
-                graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_bound_max, 7, 4);
-                graph->record_param(s.k_qsa_fewq->handle(), GP_attn_block_table, 8);
+                if (multirow)
+                {
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_attn_seqlens, 6);
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_attn_block_table, 8);
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_attn_num_pages, 9, 4);
+                }
+                else
+                {
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_T, 4, 4);
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_qpos, 6, 4);
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_bound_max, 7, 4);
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_attn_block_table, 8);
+                }
                 graph->record_param(s.k_qsa_fewq->handle(), GP_end, 0);
             }
         }
-        // Eager calls scan only the freshly scored [0, t_scan): the static's tail can hold
-        // scores from an earlier, longer sequence. Graphs patch the scan width per replay
-        const at::Tensor qsa_scores = graph ? s.qsa_scores : s.qsa_scores.narrow(1, 0, t_scan);
-        // See BC_MLAttention::run_gr: the eager pass has to allocate the split top-k workspace the captured
-        // full-width scan will use
+        // See BC_MLAttention::run_gr: the eager pass has to allocate the split top-k workspace
+        // the captured full-width scan will use
         if (!graph)
             dsa_topk_prepare(s.qsa_scores, (int) s.qsa_pool_idx.size(1));
-        dsa_topk_gr(qsa_scores, s.qsa_pool_idx, qsa_topk, graph);
+        if (multirow)
+        {
+            // Batched: per-job pool count rides as a device pointer (t_seq = q_len), so each
+            // row scans only its own freshly scored [0, t_pool[job])
+            c10::optional<at::Tensor> t_ptr = s.qsa_t_pool;
+            dsa_topk_gr(s.qsa_scores, s.qsa_pool_idx, qsa_topk, graph, t_ptr, q_len);
+        }
+        else
+        {
+            // Single-job: eager calls scan only the freshly scored [0, t_scan); graphs patch T
+            const at::Tensor qsa_scores = graph ? s.qsa_scores : s.qsa_scores.narrow(1, 0, t_scan);
+            dsa_topk_gr(qsa_scores, s.qsa_pool_idx, qsa_topk, graph);
+        }
+        if (!s.qsa_from_pools)
         {
             std::vector<void*> args =
             {
@@ -983,30 +1161,34 @@ void BC_Attention::run_gr
             }
         }
         {
-            // num_pages_per_seq 0: the kernel's per-row "batch" index then always selects
-            // block-table row 0, shared by all q_len rows of the single job
             std::vector<void*> args =
             {
                 (void*) s.q.data_ptr(),
                 (void*) cache_k.data_ptr(),
                 (void*) cache_v.data_ptr(),
                 (void*) block_table.data_ptr(),
-                (void*) s.qsa_indices.data_ptr(),
+                (void*) (s.qsa_from_pools ? s.qsa_pool_idx.data_ptr() : s.qsa_indices.data_ptr()),
                 (void*) s.partial_o.data_ptr(),
                 (void*) s.partial_ml.data_ptr(),
-                (void*) (intptr_t) (int) s.qsa_indices.size(1),
-                (void*) (intptr_t) 0,
+                (void*) (intptr_t) s.qsa_k_len,
+                (void*) (intptr_t) (s.qsa_from_pools ? (int) block_table.size(1) : 0),
                 (void*) (intptr_t) s.qsa_splits,
                 (void*) (intptr_t) s.qsa_split_len,
                 // Packed K/V pages: group scales + H32 (dead args for fp16 caches)
                 (void*) (quant_cache ? cache_k_scales.value().data_ptr() : s.q.data_ptr()),
                 (void*) (quant_cache ? cache_v_scales.value().data_ptr() : s.q.data_ptr()),
                 (void*) h32.data_ptr(),
+                (void*) cache_seqlens.data_ptr(),
             };
             s.k_qsa_split->launch(s.qsa_programs, s.qsa_splits, 1, args, stream);
             if (graph)
             {
                 graph->record_param(s.k_qsa_split->handle(), GP_attn_block_table, 3);
+                if (s.qsa_from_pools)
+                {
+                    graph->record_param(s.k_qsa_split->handle(), GP_attn_num_pages, 8, 4);
+                    graph->record_param(s.k_qsa_split->handle(), GP_attn_seqlens, 14);
+                }
                 graph->record_param(s.k_qsa_split->handle(), GP_end, 0);
             }
         }
@@ -1197,6 +1379,12 @@ void BC_Attention::run
         params.emplace_back(GP_copy2d_src, (void*) x.data_ptr());
 
     bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && (!split_in || stacked_in);
+#if defined(USE_ROCM)
+    const bool use_kv_qsa = kv_qsa_bundled && !use_qkv && !split_in && !use_k_as_v
+                            && R <= 8 && xh.numel() >= (int64_t) 3 * R * hidden_size_padded;
+#else
+    const bool use_kv_qsa = false;
+#endif
     // (separate inputs are never staged)
     void* xkptr = split_in ? (void*) xk.value().data_ptr() : xptr;
     void* xvptr = split_in ? (void*) xv.value().data_ptr() : xptr;
@@ -1226,6 +1414,10 @@ void BC_Attention::run
     else if (use_k_as_v)
     {
         params.emplace_back(GP_gemm_A, xptr);
+    }
+    else if (use_kv_qsa)
+    {
+        params.emplace_back(GP_mgemm_A, xptr);
     }
     else if (use_mgemm)
     {
@@ -1300,13 +1492,36 @@ void BC_Attention::run
         params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
     }
 
-    // QSA plane stages: qk projection, raw append, pool update
+    // QSA plane stages: qk projection (if not bundled with K/V), fused stage / raw append, pool update
     if (qsa)
     {
-        params.emplace_back(GP_gemm_A, xptr);
-        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
-        params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
-        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+        if (!use_kv_qsa)
+            params.emplace_back(GP_gemm_A, xptr);
+        if (s.qsa_stage_fused)
+        {
+            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+            if (regime == 1)
+            {
+                const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
+                params.emplace_back(GP_rope_inv_freq, (void*) ivf.data_ptr());
+                params.emplace_back(GP_rope_positions, positions ? (void*) positions.value().data_ptr() : (void*) cache_seqlens.data_ptr());
+                params.emplace_back(GP_rope_position_ids, position_ids ? (void*) position_ids.value().data_ptr() : (void*) cache_seqlens.data_ptr());
+            }
+            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+            if (regime == 1)
+            {
+                int qsa_pos_mode = positions ? 1 : (position_ids ? 2 : 0);
+                params.emplace_back(GP_rope_position, (void*) (uintptr_t) (uint32_t) position);
+                params.emplace_back(GP_rope_pid_stride, (void*) (uintptr_t) qsa_pos_mode);
+            }
+        }
+        else
+        {
+            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+        }
         params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
         params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
@@ -1314,10 +1529,11 @@ void BC_Attention::run
 
     if (qsa && regime == 1)
     {
-        // Indexer-query rope, scoring/top-k bounds (in block units), tail expansion and the
-        // gathered attention. The index list and split configuration are slot statics
+        // Indexer-query rope (if unfused), scoring/top-k bounds (in block units), tail expansion
+        // (if !s.qsa_from_pools) and the gathered attention
+        const bool multirow = bsz > 1;
         int t_scan = (int) (t_total / qsa_cr);
-        if (inv_freq)
+        if (!s.qsa_stage_fused && inv_freq)
         {
             const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
             int pid_stride = (position_ids && position_ids.value().dim() == 3) ? rotate_dims : 1;
@@ -1327,13 +1543,28 @@ void BC_Attention::run
             params.emplace_back(GP_rope_position_ids, position_ids ? (void*) position_ids.value().data_ptr() : nullptr);
             params.emplace_back(GP_rope_pid_stride, (void*) (uintptr_t) pid_stride);
         }
-        params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);
-        params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);
-        params.emplace_back(GP_dsa_bound_max, (void*) (uintptr_t) (uint32_t) t_scan);
-        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
-        params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);   // top-k
-        params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);   // expand
-        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());    // gather
+        if (multirow)
+        {
+            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+        }
+        else
+        {
+            params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);
+            params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);
+            params.emplace_back(GP_dsa_bound_max, (void*) (uintptr_t) (uint32_t) t_scan);
+            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+            params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);   // top-k
+        }
+        if (!s.qsa_from_pools)
+            params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);   // expand
+        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());        // gather
+        if (s.qsa_from_pools)
+        {
+            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+        }
     }
     else
     {

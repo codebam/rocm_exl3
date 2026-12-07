@@ -159,6 +159,19 @@ struct BC_Attention
     int qsa_cr = 0;              // compress ratio P (tokens per block)
     at::Tensor qsa_raw_plane;    // flat (pages * page_size, D_i) fp16
     at::Tensor qsa_pool_plane;   // flat (pages * page_size / P, D_i) fp16
+#if defined(USE_ROCM)
+    // 3-way K + V + index_qk list-mode mgemm bundle (RDNA multirow GEMV, R <= 8)
+    bool kv_qsa_bundled = false;
+    at::Tensor kv_qsa_ptrs_trellis;
+    at::Tensor kv_qsa_ptrs_suh;
+    at::Tensor kv_qsa_ptrs_svh;
+    at::Tensor kv_qsa_size_n;
+    at::Tensor kv_qsa_carrier;
+    float kv_qsa_K = 0.0f;
+    bool kv_qsa_mcg = false;
+    bool kv_qsa_mul1 = false;
+    int kv_qsa_n_div = 0;
+#endif
 
     // Head clips (set_head_clip)
     bool clip = false;
@@ -225,15 +238,22 @@ struct BC_Attention
         at::Tensor qsa_wts;      // (R, H_i) fp16, filled with 1.0 (uniform head weights)
         at::Tensor qsa_scores;   // (R, S_max) fp32 (fp16 accepted), -inf filled once
         at::Tensor qsa_pool_idx; // (R, KP_pool) i32 selected block ids
-        at::Tensor qsa_indices;  // (R, K_pad) i32 expanded token indices
+        at::Tensor qsa_indices;  // (R, K_pad) i32 expanded token indices (unused when qsa_from_pools)
+        at::Tensor qsa_t_pool;   // (bsz,) i32 per-job complete pool count (bsz > 1 MULTIROW)
         std::shared_ptr<TritonKernel> k_qsa_stage, k_qsa_raw_append, k_qsa_pool_update,
             k_qsa_fewq, k_qsa_expand, k_qsa_split, k_qsa_combine;
+        bool qsa_stage_fused = false; // k_qsa_stage fuses raw_k paged append (+ NEOX RoPE in regime 1)
+        bool qsa_from_pools = false;  // k_qsa_split reads qsa_pool_idx directly (skips k_qsa_expand)
+        int qsa_k_len = 0;            // expanded token width passed to k_qsa_split
         int qsa_fewq_gy = 0;
         int qsa_fewq_bn = 128;
         bool qsa_fewq_mq = false;
         int qsa_splits = 0;
         int qsa_split_len = 0;
         int qsa_programs = 0;
+#if defined(USE_ROCM)
+        at::Tensor kv_qsa_c_ptrs;     // (3,) i64 output pointers: [k, v, qsa_qk]
+#endif
 
         // Inkling2-family statics (configure_slot_extras)
         at::Tensor kvc;          // (2, R, kvh * hd) K/V after their convolutions (k4 / v4 then view these)

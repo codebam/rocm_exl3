@@ -297,6 +297,10 @@ class BCAttn:
             self.qsa_idx = idx
             self.qsa_layer = qsa_layer
             self.qsa_threshold = idx.sparse_threshold()
+            self.qsa_neox = int(rope.rope_settings.rope_style) == 2
+            self.qsa_from_pools_ok = (
+                idx.compress_ratio >= 2 and 32 % idx.compress_ratio == 0 and _is_pow2(idx.compress_ratio)
+            )
             qsa_q_norm_w = idx.q_layernorm.weight.data.half().contiguous()
             qsa_k_norm_w = idx.k_layernorm.weight.data.half().contiguous()
             qsa_raw_plane = qsa_layer.raw_k.view(-1, idx.head_dim)
@@ -365,7 +369,7 @@ class BCAttn:
             caches += [self.qsa_layer.raw_k, self.qsa_layer.pooled]
         return all(t.untyped_storage().nbytes() < 2 ** 31 for t in caches if isinstance(t, torch.Tensor))
 
-    def _configure(self, bsz: int, q_len: int, causal: bool, regime: int):
+    def _configure(self, bsz: int, q_len: int, causal: bool, regime: int, inv_freq_1d: bool = True):
         import triton
         from .triton_paged import (
             _HAS_GATHER,
@@ -542,7 +546,7 @@ class BCAttn:
         )
 
         if self.qsa:
-            self._configure_qsa(bsz, q_len, regime)
+            self._configure_qsa(bsz, q_len, regime, inv_freq_1d)
 
         if self.kv_conv or self.per_query:
             kvc = dyn = rel_st = rel = qsinks = None
@@ -585,12 +589,13 @@ class BCAttn:
             self._qsa_sparse_geometry(rows)
         return programs * splits * block_h * self.head_dim, programs * splits * block_h * 2
 
-    def _configure_qsa(self, bsz: int, q_len: int, regime: int):
+    def _configure_qsa(self, bsz: int, q_len: int, regime: int, inv_freq_1d: bool = True):
         import triton
         from .mla_triton import _mla_plane_update_kernel
         from .dsa_triton import _dsa_indexer_fewq_kernel, _dsa_indexer_fewq_mq_kernel, _dsa_pool_expand_kernel
         from .qsa_triton import (
             _qsa_stage_kernel,
+            _qsa_stage_fused_kernel,
             _qsa_pool_update_kernel,
             _qsa_sparse_split_kernel,
         )
@@ -606,7 +611,7 @@ class BCAttn:
         R = bsz * q_len
         rope = self.module.rope
         # The rotary width (sin/cos table width): the C++ side narrows the query rope view to
-        # it and the pool kernel rotates its leading segment
+        # it and the pool/fused-stage kernels rotate their leading segment
         rotate_dims = 2 * rope.inv_freq.numel()
 
         def sbuf(tag, *shape, dtype = torch.half):
@@ -616,19 +621,40 @@ class BCAttn:
 
         qk = sbuf("bca_qsa_qk", R, (Hi + 1) * Di)
         q = sbuf("bca_qsa_q", R, Hi, Di)
-        kraw = sbuf("bca_qsa_kraw", R, Di)
 
         pr32 = self._pointer_range_32()
-        k_stage = _compile_kernel(dev, _qsa_stage_kernel,
-            {"qk": "*fp16:16", "q_norm_w": "*fp16:16", "q_out": "*fp16:16", "k_out": "*fp16:16", "R": "i32"}
-            | {n: "constexpr" for n in ("eps", "H_i", "D")},
-            dict(eps = float(idx.q_layernorm.rms_norm_eps), H_i = Hi, D = Di), 2, 1, pointer_range_32 = ROCM)
+        fuse_stage = (regime == 0) or (self.qsa_neox and inv_freq_1d)
+        if fuse_stage:
+            kraw = g_tensor_cache.get(dev, (1,), torch.half, "bca_dummy")
+            k_stage = _compile_kernel(dev, _qsa_stage_fused_kernel,
+                {"qk": "*fp16:16", "q_norm_w": "*fp16:16", "q_out": "*fp16:16",
+                 "raw_plane": "*fp16:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
+                 "inv_freq": "*fp32", "positions": "*i32", "position_ids": "*i32",
+                 "t_pool_out": "*i32:16", "num_pages_per_seq": "i32", "position": "i32",
+                 "pos_mode": "i32"}
+                | {n: "constexpr" for n in (
+                    "eps", "H_i", "D", "ROPE_R", "attn_factor", "page_size", "append_len",
+                    "DO_Q", "WRITE_T_POOL", "CR")},
+                dict(eps = float(idx.q_layernorm.rms_norm_eps), H_i = Hi, D = Di,
+                     ROPE_R = rotate_dims, attn_factor = float(rope.attn_factor),
+                     page_size = PAGE_SIZE, append_len = q_len,
+                     DO_Q = 1 if regime == 1 else 0,
+                     WRITE_T_POOL = 1 if (regime == 1 and bsz > 1) else 0,
+                     CR = cr),
+                2, 1, pointer_range_32 = pr32)
+            k_raw_append = None
+        else:
+            kraw = sbuf("bca_qsa_kraw", R, Di)
+            k_stage = _compile_kernel(dev, _qsa_stage_kernel,
+                {"qk": "*fp16:16", "q_norm_w": "*fp16:16", "q_out": "*fp16:16", "k_out": "*fp16:16", "R": "i32"}
+                | {n: "constexpr" for n in ("eps", "H_i", "D")},
+                dict(eps = float(idx.q_layernorm.rms_norm_eps), H_i = Hi, D = Di), 2, 1, pointer_range_32 = ROCM)
 
-        k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
-            {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
-             "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
-            | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
-            dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
+            k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
+                {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
+                 "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
+                | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
+                dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
 
         k_pool_update = _compile_kernel(dev, _qsa_pool_update_kernel,
             {"raw_plane": "*fp16:16", "pool_plane": "*fp16:16", "k_norm_w": "*fp16:16",
@@ -647,6 +673,7 @@ class BCAttn:
         if regime == 1:
             k_pad, kp_pool, block_h, h_blocks, programs, block_n, splits, split_len = \
                 self._qsa_sparse_geometry(R)
+            mr = 1 if bsz > 1 else 0
             wts = sbuf("bca_qsa_wts", R, Hi)
             wts.fill_(1.0)
             cap = self.qsa_layer.pooled.shape[0] * self.qsa_layer.pooled.shape[1]
@@ -657,7 +684,6 @@ class BCAttn:
             # graph patches the top-k scan width to T afterwards; eager calls narrow it to T)
             scores.fill_(-float("inf"))
             pool_idx = sbuf("bca_qsa_pool_idx", R, kp_pool, dtype = torch.int32)
-            indices = sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
 
             epp = PAGE_SIZE // cr
             fewq_bn = epp if (0 < epp < 128 and 128 % epp == 0 and epp >= 32) else 128
@@ -665,10 +691,13 @@ class BCAttn:
             fewq_rt_sig = {
                 "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
                 "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
-                "T": "i32", "R": "i32", "q_pos0": "i32",
-                "bound_max": "i32", "block_table": "*i32:16", "num_pages_per_row": "i32",
+                "T": "*i32:16" if mr else "i32",
+                "R": "i32",
+                "q_pos0": "*i32" if mr else "i32",
+                "bound_max": "*i32:16" if mr else "i32",
+                "block_table": "*i32:16", "num_pages_per_row": "i32",
             }
-            use_mq = (q_len == 1) or (2 <= q_len <= 8 and _is_pow2(Hi) and q_len * Hi <= 32)
+            use_mq = (not mr) and ((q_len == 1) or (2 <= q_len <= 8 and _is_pow2(Hi) and q_len * Hi <= 32))
             if use_mq:
                 m_pad = max(16, 1 << (q_len * Hi - 1).bit_length())
                 r_max = 1 if q_len == 1 else (m_pad // Hi)
@@ -687,15 +716,18 @@ class BCAttn:
                         "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
                     dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
                          S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                         BLOCK_N = fewq_bn, SEQ = q_len, MULTIROW = 0, EPP = epp,
+                         BLOCK_N = fewq_bn, SEQ = q_len, MULTIROW = mr, EPP = epp,
                          DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
 
-            k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
-                {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": "i32"}
-                | {n: "constexpr" for n in (
-                    "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
-                dict(P = cr, SEL = idx.block_topk, K_pad = k_pad, KP_pool = kp_pool,
-                     TAIL = 1, SEQ = q_len, MULTIROW = 0, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
+            from_pools = self.qsa_from_pools_ok and (block_n % cr == 0)
+            if not from_pools:
+                indices = sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
+                k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
+                    {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": "i32"}
+                    | {n: "constexpr" for n in (
+                        "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
+                    dict(P = cr, SEL = idx.block_topk, K_pad = k_pad, KP_pool = kp_pool,
+                         TAIL = 1, SEQ = q_len, MULTIROW = 0, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
 
             # Quantized K/V: the gather reads the packed pages through the shared QC
             # loaders (scales + H32 appended to the runtime args, same as the dense slots)
@@ -704,14 +736,19 @@ class BCAttn:
                 {"q": "*fp16:16", "k_cache": ct, "v_cache": ct, "block_table": "*i32:16",
                  "indices": "*i32:16", "partial_o": "*fp32:16", "partial_ml": "*fp32:16",
                  "k_len": "i32", "num_pages_per_seq": "i32", "num_splits": "i32",
-                 "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16"}
+                 "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16",
+                 "h32": "*fp16:16", "cache_seqlens": "*i32"}
                 | {n: "constexpr" for n in (
                     "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
-                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL")},
+                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL",
+                    "FROM_POOLS", "CR", "SEL", "Q_LEN")},
                 dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
-                     page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
+                     page_size = PAGE_SIZE, head_dim = self.head_dim,
+                     K_pad = kp_pool if from_pools else k_pad,
                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
-                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False),
+                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False,
+                     FROM_POOLS = 1 if from_pools else 0, CR = cr, SEL = idx.block_topk,
+                     Q_LEN = q_len),
                 _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
@@ -770,21 +807,23 @@ class BCAttn:
         bsz, q_len, _ = x.shape
 
         # QSA regime: dense below the sparse threshold (top-k cannot exclude anything there, so
-        # dense attention is exact), gathered sparse above it. Sparse slots are decode-only;
-        # other shapes fall back to the eager path, which maintains the planes identically
+        # dense attention is exact), gathered sparse above it. Sparse slots cover bsz 1..DECODE_MAX_BSZ
+        # (single-job or MULTIROW) and q_len 1..MAX_QLEN when causal; other shapes fall back to eager
         regime, t_total = 0, 0
+        inv_freq_1d = inv_freq is None or inv_freq.dim() == 1
         if self.qsa:
             assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
             t_total = int(host_seqlens.max().item()) + q_len
             if t_total > self.qsa_threshold:
-                # sparse slots are single-job; every query row of the chunk gets its own
-                # selection (MTP-verify shapes included)
-                if bsz > 1 or not causal:
+                if not causal:
+                    return None
+                if bsz > 1 and not (self.qsa_neox and self.qsa_from_pools_ok and inv_freq_1d):
                     return None
                 regime = 1
-                # The generator usually passes positions as a tensor and leaves the scalar at
-                # 0; the scoring/expansion bounds consume the scalar
-                position = int(host_seqlens[0].item())
+                if bsz == 1:
+                    # The generator usually passes positions as a tensor and leaves the scalar at
+                    # 0; the single-job scoring/expansion bounds consume the scalar
+                    position = int(host_seqlens[0].item())
         if self.kv_conv:
             # The conv mode picks the convolution kernel, so each mode has its own slots
             regime = conv_mode
@@ -797,7 +836,7 @@ class BCAttn:
         skey = (tuple(inv_freq.shape) if inv_freq is not None else None, causal)
         if self.slot_widths.get((bsz, q_len, regime), ...) != skey:
             try:
-                self._configure(bsz, q_len, causal, regime)
+                self._configure(bsz, q_len, causal, regime, inv_freq_1d)
             except BCKernelTooLarge:
                 return None   # eager path sizes its own tiles
             self.slot_widths[(bsz, q_len, regime)] = skey

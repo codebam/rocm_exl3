@@ -700,7 +700,7 @@ static inline size_t exl3_gemv_smem_bytes_fused(int warps_per_block, bool splitk
 // in place, with the scale indexed by lane from the caller's pre-offset
 // pointer. One warp rotates one 128-block; all 32 lanes enter.
 
-__device__ __forceinline__ void exl3_gemv_had_out_128_h
+__device__ __forceinline__ half4 exl3_gemv_had_out_128_h_ret
 (
     half* io,                             // 128 halves of C, in place
     const half* __restrict__ scale,       // 128 halves of svh
@@ -732,6 +732,18 @@ __device__ __forceinline__ void exl3_gemv_had_out_128_h
     v.y = __hmul2(v.y, scales.y);
 
     ((half4*) io)[lane] = v;
+    return v;
+}
+
+__device__ __forceinline__ void exl3_gemv_had_out_128_h
+(
+    half* io,                             // 128 halves of C, in place
+    const half* __restrict__ scale,       // 128 halves of svh
+    const float r_scale,                  // 1/sqrt(128) * routing weight
+    const int lane
+)
+{
+    (void) exl3_gemv_had_out_128_h_ret(io, scale, r_scale, lane);
 }
 
 __device__ __forceinline__ void exl3_gemv_had_out_128_f

@@ -34,6 +34,7 @@ class Graph;
 // separate rotation / reduction kernels.
 #define EXL3_MGEMV_SEG_COUNTERS (128 * 256)
 #define EXL3_MGEMV_RED_COUNTERS (32 * 256)
+#define EXL3_MOE_PAIR_COUNTERS  (64 * 256)
 struct Exl3MgemvParams
 {
     void* C;

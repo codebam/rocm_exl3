@@ -10,7 +10,7 @@
 //
 // This path reads the weights once for up to 8 rows. The dot core is the
 // barrier-free m == 1 core (exl3_gemv_dot_tile_direct) with a row tile M in
-// {2, 4, 8} chosen as the smallest >= m: one B dequant per k-tile feeds M
+// {2, 3, 4, 6, 8} chosen as the smallest >= m: one B dequant per k-tile feeds M
 // pairs of fdot2 accumulators, and each row's chain is exactly the m == 1
 // chain, so row r of an m-row call is bit-identical to a separate m == 1 call
 // on that row. Rows past m are
@@ -106,6 +106,16 @@ static bool exl3_gemv_mr_weighted_enabled()
     return on;
 }
 
+static bool exl3_rocm_moe_fuse_act_enabled()
+{
+    static const bool on = []
+    {
+        const char* env = std::getenv("EXL3_ROCM_MOE_FUSE_ACT");
+        return !env || atoi(env) != 0;
+    }();
+    return on;
+}
+
 static inline int exl3_gemv_mr_min_m(int n_tiles)
 {
     return (exl3_gemv_mr_m1_enabled() && n_tiles <= EXL3_GEMV_SPLITK_MAX_TILES) ? 1 : 2;
@@ -147,6 +157,7 @@ struct Exl3GemvMrParams
     const half* weights;
     int seg_counters[EXL3_MGEMV_SEG_COUNTERS];
     int red_counters[EXL3_MGEMV_RED_COUNTERS];   // weighted reduce, per output segment
+    int pair_counters[EXL3_MOE_PAIR_COUNTERS];   // MoE gate|up pair arrival, per (slot, segment)
 };
 
 static Exl3GemvMrParams* exl3_gemv_mr_param_block(int device, bool allow_alloc)
@@ -831,7 +842,12 @@ void exl3_gemv_mr_dot_multi
 
 static inline int exl3_gemv_mr_row_tile(int size_m)
 {
-    return size_m <= 1 ? 1 : (size_m <= 2 ? 2 : (size_m <= 4 ? 4 : 8));
+    if (size_m <= 1) return 1;
+    if (size_m <= 2) return 2;
+    if (size_m <= 3) return 3;
+    if (size_m <= 4) return 4;
+    if (size_m <= 6) return 6;
+    return 8;
 }
 
 // Split-K wave count: the m == 1 rule (shape-aware; EXL3_GEMV_SPLITK_WARPS
@@ -857,7 +873,9 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
     switch (m_tile) { \
         case 1: LAUNCH_MR_M(bits_val, codebook, warps_val, 1, kernel_name, __VA_ARGS__) break; \
         case 2: LAUNCH_MR_M(bits_val, codebook, warps_val, 2, kernel_name, __VA_ARGS__) break; \
+        case 3: LAUNCH_MR_M(bits_val, codebook, warps_val, 3, kernel_name, __VA_ARGS__) break; \
         case 4: LAUNCH_MR_M(bits_val, codebook, warps_val, 4, kernel_name, __VA_ARGS__) break; \
+        case 6: LAUNCH_MR_M(bits_val, codebook, warps_val, 6, kernel_name, __VA_ARGS__) break; \
         case 8: LAUNCH_MR_M(bits_val, codebook, warps_val, 8, kernel_name, __VA_ARGS__) break; \
     }
 #define LAUNCH_MR_CB(bits_val, codebook, kernel_name, ...) \
@@ -955,7 +973,9 @@ bool exl3_gemv_multirow_try_launch
             #define LAUNCH_NSK_CB(bits_val, codebook) \
                 switch (m_tile) { \
                     case 2: LAUNCH_NSK_M(bits_val, codebook, 2) break; \
+                    case 3: LAUNCH_NSK_M(bits_val, codebook, 3) break; \
                     case 4: LAUNCH_NSK_M(bits_val, codebook, 4) break; \
+                    case 6: LAUNCH_NSK_M(bits_val, codebook, 6) break; \
                     case 8: LAUNCH_NSK_M(bits_val, codebook, 8) break; \
                 }
             #define LAUNCH_NSK_K(bits_val) \
@@ -1098,7 +1118,7 @@ bool exl3_mgemv_multirow_try_launch
 #undef LAUNCH_MR_M
 
 // =============================================================================
-// Routed-MoE decode in four launches: exl3_rocm::moe_decode
+// Routed-MoE decode in three launches: exl3_rocm::moe_decode
 // =============================================================================
 //
 // The per-token MoE route runs a routed expert block as exl3_mgemm(gate) +
@@ -1106,18 +1126,19 @@ bool exl3_mgemv_multirow_try_launch
 // launches per layer at m == 1 (each mgemm is a rotation + a dot kernel here),
 // and every one of them costs a command-processor gap on top of its run time --
 // decode is GPU-bound (the host runs ahead), so launches are paid in GPU time.
-// This op runs the same arithmetic in four:
+// This op runs the same arithmetic in three launches (four when
+// EXL3_ROCM_MOE_FUSE_ACT=0 or pair_counters cannot cover S * (I / 128)):
 //
 //   1. exl3_moe_dec_had_gu    rotate each token's input once per (slot, gate|up)
 //                             into yh -- slot j < S is gate[sel[j]], j >= S is
 //                             up[sel[j - S]]; token = (j mod S) / top_k, read in
 //                             place (no replicated input rows at bsz > 1)
-//   2. exl3_moe_dec_dot       gate and up as one 2S-slot split-K GEMV (the
-//                             multi-row body, row tile 1, fused output rotation)
-//   3. exl3_moe_dec_had_act   silu(gate) * up in registers (act_mul_kernel_h's
-//                             half2 arithmetic and act_limit clamp, verbatim),
-//                             rotated with the down projection's suh into A_had
-//   4. exl3_moe_dec_dot       down, weighted, with the mgemv fused epilogue's
+//   2. exl3_moe_dec_dot       gate and up as one 2S-slot split-K GEMV (row tile
+//                             1, fused output rotation); the 2nd finisher of each
+//                             (slot, segment) gate|up pair fuses silu(gate) * up
+//                             (act_mul_kernel_h's half2 arithmetic and act_limit
+//                             clamp, verbatim) + down input Hadamard -> a_had
+//   3. exl3_moe_dec_dot       down, weighted, with the mgemv fused epilogue's
 //                             grouped reduce: token t's routed sum -> out row t
 //
 // Every value is the one the four-mgemm route produces: the rotations, dot core
@@ -1246,7 +1267,98 @@ void exl3_moe_dec_had_act
     exl3_moe_had_in_128_v(a, a_had + off, suh + seg * 128, lane);
 }
 
-// Gate|up (weighted = false: 2S slots, table split at S) or down (weighted: S slots)
+// Fused gate|up epilogue: stores the block's tpb tiles into gu, completes the
+// 8-tile segment's output Hadamard + svh, then arrives at pair_counter[js, seg].
+// The 2nd finisher of the (gate, up) pair keeps its own 128 output halves in
+// registers (v), acquires its sibling's 128 halves from gu, computes silu(g)*u
+// (respecting act_limit), scales by d_suh[exp_id], runs the 128-element input
+// Hadamard, and writes directly to a_had[js, seg * 128 ..].
+__device__ __forceinline__ void exl3_moe_fused_gu_epilogue
+(
+    const float* acc,                        // tpb tile accumulators (lanes 0-15)
+    const int tpb,                           // 1 or 2; tile_n0 is aligned to tpb within seg = tile_n0 / 8
+    half* gu,                                // (2S, size_n) scratch
+    const int64_t row_off,                   // j * size_n
+    const int size_n,                        // I
+    const int tile_n0,
+    const int lane,
+    const half* __restrict__ svh,            // svh for this (gate|up, expert)
+    int* seg_counter,                        // pb->seg_counters + j * n_segs + seg
+    int* pair_counter,                       // pb->pair_counters + js * n_segs + seg
+    half* a_had_dst,                         // (S, size_n) output
+    const uintptr_t* __restrict__ d_suh_list,// (E) down suh table
+    const int exp_id,                        // (int) sel[js]
+    const int js,                            // slot in [0, S)
+    const int S,
+    const bool is_up,                        // j >= S
+    const float act_limit
+)
+{
+    // 1. Store all tpb tiles for this (j, seg)
+    if (lane < 16)
+    {
+        for (int t = 0; t < tpb; ++t)
+        {
+            const int64_t out_idx = row_off + (tile_n0 + t) * 16 + lane;
+            gu[out_idx] = __float2half(acc[t]);
+        }
+    }
+
+    // 2. Arrive at the 8-tile segment
+    __threadfence();
+    int old = 0;
+    if (lane == 0) old = atomicAdd(seg_counter, tpb);
+    old = __shfl(old, 0, 32);
+    if (old != 8 - tpb) return;
+
+    // 3. Last arriving block of the segment: acquire tiles, reset counter, rotate in place
+    __threadfence();
+    if (lane == 0) *seg_counter = 0;
+    const int seg = tile_n0 / 8;
+    const int64_t seg_off = row_off + (int64_t) seg * 128;
+    const float r_scale = 0.088388347648f;  // 1/sqrt(128)
+    const half4 v = exl3_gemv_had_out_128_h_ret(gu + seg_off, svh + seg * 128, r_scale, lane);
+
+    // 4. Publish rotated segment in gu before arriving at the gate|up pair counter
+    __threadfence();
+    int pold = 0;
+    if (lane == 0) pold = atomicAdd(pair_counter, 1);
+    pold = __shfl(pold, 0, 32);
+    if (pold != 1) return;
+
+    // 5. 2nd finisher: acquire sibling segment from gu, reset pair counter,
+    //    apply silu(g)*u + act_limit clamp + down input Hadamard -> a_had_dst
+    __threadfence();
+    if (lane == 0) *pair_counter = 0;
+    const int64_t a_off = (int64_t) js * size_n + (int64_t) seg * 128;
+    const int64_t sib_off = is_up ? a_off : (a_off + (int64_t) S * size_n);
+    const half4 sib = ((const half4*) (gu + sib_off))[lane];
+    const half4 g = is_up ? sib : v;
+    const half4 u = is_up ? v : sib;
+
+    half2 xg[2] = { g.x, g.y };
+    half2 yu[2] = { u.x, u.y };
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+    {
+        half2 x2 = exl3_moe_silu_h2(xg[i]);
+        half2 y2 = yu[i];
+        if (act_limit != 0.0f)
+        {
+            y2 = __hmax2(y2, __float2half2_rn(-act_limit));
+            y2 = __hmin2(y2, __float2half2_rn(act_limit));
+            x2 = __hmin2(x2, __float2half2_rn(act_limit));
+        }
+        xg[i] = __hmul2(x2, y2);
+    }
+    half4 a;
+    a.x = xg[0];
+    a.y = xg[1];
+    const half* d_suh = (const half*) d_suh_list[exp_id];
+    exl3_moe_had_in_128_v(a, a_had_dst + a_off, d_suh + seg * 128, lane);
+}
+
+// Gate|up (weighted = false: 2S slots, table split at S, optional fused had_act) or down (weighted: S slots)
 template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK>
 static __global__
 __launch_bounds__(WARPS_PER_BLOCK * 32)
@@ -1257,9 +1369,9 @@ void exl3_moe_dec_dot
     const uintptr_t* __restrict__ B_list,
     const uintptr_t* __restrict__ svh_list,
     const int64_t* __restrict__ sel,
-    const half* __restrict__ weights,      // (S) for the weighted form, else nullptr
-    const half* __restrict__ A_had,        // (slots, size_k)
-    void* __restrict__ C,                  // (slots, size_n)
+    const half* __restrict__ weights,         // (S) for the weighted form, else nullptr
+    const half* __restrict__ A_had,           // (slots, size_k)
+    void* __restrict__ C,                     // (slots, size_n)
     const int size_k,
     const int size_n,
     const int S,
@@ -1267,8 +1379,11 @@ void exl3_moe_dec_dot
     const int num_tokens,
     const int core,
     const int tpb,
-    void* __restrict__ out_dst,            // optional separate reduction destination (num_tokens, out_ld)
-    const int out_ld
+    void* __restrict__ out_dst,               // optional separate reduction destination (num_tokens, out_ld)
+    const int out_ld,
+    half* __restrict__ a_had_dst,             // optional fused gate|up -> silu*up + down had_in output (S, size_n)
+    const uintptr_t* __restrict__ d_suh_list, // (E) down suh table when a_had_dst != nullptr
+    const float act_limit
 )
 {
     const int warp_id = threadIdx.x / 32;
@@ -1278,8 +1393,30 @@ void exl3_moe_dec_dot
     const int n_tiles = size_n / 16;
     const int n_segs = size_n / 128;
     const int js = j < S ? j : j - S;
-    const int mat = (int) sel[js] + (j < S ? 0 : E);
+    const int exp_id = (int) sel[js];
+    const int mat = exp_id + (j < S ? 0 : E);
     const int64_t row_off = (int64_t) j * size_n;
+
+    const half* A_j = A_had + (int64_t) j * size_k;
+    const uint16_t* B_mat = (const uint16_t*) B_list[mat];
+
+    extern __shared__ char shared_mem[];
+    float* sh_red = (float*) shared_mem;
+    constexpr int T = EXL3_GEMV_TILES_TMAX;
+    float acc[T];
+    exl3_gemv_dot_tile_splitk_t<bits, cb, WARPS_PER_BLOCK, 1, false, T>
+    (
+        core, tpb, A_j, size_k, B_mat, size_k, n_tiles, tile_n, warp_id, lane, sh_red, acc,
+        [&](int tn, int k0, int k1, float* o)
+        {
+            exl3_gemv_dot_tile_direct_mr<bits, cb, 1>(A_j, size_k, B_mat, n_tiles, tn, lane, k0, k1, o, 1);
+        },
+        1
+    );
+    if (warp_id != 0) return;
+
+    const half* svh_mat = (const half*) svh_list[mat];
+    int* seg_ctr = pb->seg_counters + j * n_segs + tile_n / 8;
 
     if (weights)
     {
@@ -1288,35 +1425,43 @@ void exl3_moe_dec_dot
         {
             const int top_k = S / num_tokens;
             const int token = j / top_k;
-            exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1>
+            exl3_gemv_fused_epilogue_t<c_fp32>
             (
-                A_had + (int64_t) j * size_k, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
-                C, row_off, size_n, 1, (const half*) svh_list[mat],
-                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
-                w_scale, pb->red_counters + token * n_segs, top_k, size_n, num_tokens,
-                out_dst, out_ld, token
+                acc, tpb, C, row_off, size_n, tile_n, lane, svh_mat, w_scale,
+                seg_ctr, pb->red_counters + token * n_segs + tile_n / 8,
+                top_k, num_tokens, out_dst, out_ld, token
             );
         }
         else
         {
-            exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1>
+            exl3_gemv_fused_epilogue_t<c_fp32>
             (
-                A_had + (int64_t) j * size_k, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
-                C, row_off, size_n, 1, (const half*) svh_list[mat],
-                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
-                w_scale, pb->red_counters, S, size_n, num_tokens
+                acc, tpb, C, row_off, size_n, tile_n, lane, svh_mat, w_scale,
+                seg_ctr, pb->red_counters + tile_n / 8,
+                S, num_tokens
             );
         }
+        return;
     }
-    else
+
+    if constexpr (!c_fp32)
     {
-        exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1>
-        (
-            A_had + (int64_t) j * size_k, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
-            C, row_off, size_n, 1, (const half*) svh_list[mat],
-            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
-        );
+        if (a_had_dst)
+        {
+            exl3_moe_fused_gu_epilogue
+            (
+                acc, tpb, (half*) C, row_off, size_n, tile_n, lane, svh_mat,
+                seg_ctr, pb->pair_counters + js * n_segs + tile_n / 8,
+                a_had_dst, d_suh_list, exp_id, js, S, j >= S, act_limit
+            );
+            return;
+        }
     }
+
+    exl3_gemv_fused_epilogue_mr<c_fp32, 1>
+    (
+        acc, tpb, C, row_off, size_n, 1, tile_n, lane, svh_mat, seg_ctr
+    );
 }
 
 static void exl3_moe_dec_launch_dot
@@ -1324,7 +1469,8 @@ static void exl3_moe_dec_launch_dot
     Exl3GemvMrParams* pb, const uintptr_t* B_list, const uintptr_t* svh_list, const int64_t* sel,
     const half* weights, const half* A_had, void* C, int size_k, int size_n, int S, int E,
     int num_tokens, int slots, int top_k, int K, int cb, bool c_fp32, int device, cudaStream_t stream,
-    void* out_dst = nullptr, int out_ld = 0
+    void* out_dst = nullptr, int out_ld = 0,
+    half* a_had_dst = nullptr, const uintptr_t* d_suh_list = nullptr, float act_limit = 0.0f
 )
 {
     const int n_tiles = size_n / 16;
@@ -1341,9 +1487,11 @@ static void exl3_moe_dec_launch_dot
 
     #define MOE_DEC_L3(bits_val, codebook, warps_val) \
         if (c_fp32) hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, true, codebook, warps_val>), grid, block, smem, stream, \
-            pb, B_list, svh_list, sel, weights, A_had, C, size_k, size_n, S, E, num_tokens, core, tpb, out_dst, out_ld); \
+            pb, B_list, svh_list, sel, weights, A_had, C, size_k, size_n, S, E, num_tokens, core, tpb, out_dst, out_ld, \
+            a_had_dst, d_suh_list, act_limit); \
         else hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, false, codebook, warps_val>), grid, block, smem, stream, \
-            pb, B_list, svh_list, sel, weights, A_had, C, size_k, size_n, S, E, num_tokens, core, tpb, out_dst, out_ld);
+            pb, B_list, svh_list, sel, weights, A_had, C, size_k, size_n, S, E, num_tokens, core, tpb, out_dst, out_ld, \
+            a_had_dst, d_suh_list, act_limit);
     #define MOE_DEC_L2(bits_val, codebook) \
         switch (warps) { \
             case 2:  MOE_DEC_L3(bits_val, codebook, 2)  break; \
@@ -1462,6 +1610,10 @@ void exl3_rocm_moe_decode
 
     const int64_t* sel_p = (const int64_t*) sel.data_ptr();
 
+    const bool fuse_act = exl3_rocm_moe_fuse_act_enabled()
+        && (I % 128 == 0)
+        && ((int64_t) S * (I / 128) <= EXL3_MOE_PAIR_COUNTERS);
+
     // 1. gate|up input rotation
     {
         int blocks = CEIL_DIVIDE(2 * S * (Hi / 128) * 32, 256);
@@ -1469,11 +1621,15 @@ void exl3_rocm_moe_decode
             (const half*) y.data_ptr(), sel_p, (const uintptr_t*) gu_suh.data_ptr(),
             (half*) yh.data_ptr(), Hi, S, top_k, E);
     }
-    // 2. gate|up GEMV, 2S slots
+    // 2. gate|up GEMV, 2S slots (with fused silu*up + down input Hadamard when fuse_act)
     exl3_moe_dec_launch_dot(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
         sel_p, nullptr, (const half*) yh.data_ptr(), gu.data_ptr(), Hi, I, S, E, 1, 2 * S, top_k,
-        (int) K_gu, (int) cb_gu, false, device, stream);
-    // 3. activation + down input rotation
+        (int) K_gu, (int) cb_gu, false, device, stream, nullptr, 0,
+        fuse_act ? (half*) a_had.data_ptr() : nullptr,
+        fuse_act ? (const uintptr_t*) d_suh.data_ptr() : nullptr,
+        (float) act_limit);
+    // 3. activation + down input rotation (only when unfused)
+    if (!fuse_act)
     {
         int blocks = CEIL_DIVIDE(S * (I / 128) * 32, 256);
         hipLaunchKernelGGL(exl3_moe_dec_had_act, dim3(blocks), dim3(256), 0, stream,

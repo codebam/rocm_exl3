@@ -136,6 +136,7 @@ class PLELayerState:
 # Prefill row slab for the fused stream pass (see forward_streams); 0 runs the chunk whole
 _ple_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "1024"))
 _ple_decode_fast = os.environ.get("EXL3_PLE_FAST", "1") != "0"
+_ple_fp16_kv = os.environ.get("EXL3_PLE_FP16_KV", "1") != "0"
 
 
 class PLELayer(Module):
@@ -246,6 +247,8 @@ class PLELayer(Module):
             self.recurrent_layers = []
             self.tp_recurrent_lookup = {}
             self.conv_w = None
+            self._kv_w_fp16 = None
+            self._dec_kv_buf = None
             self._dec_key_buf = None
             self._dec_val_buf = None
             self._dec_history = None
@@ -327,6 +330,8 @@ class PLELayer(Module):
         self.tp_recurrent_lookup = {}
 
         self.conv_w = None
+        self._kv_w_fp16 = None
+        self._dec_kv_buf = None
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
@@ -356,6 +361,8 @@ class PLELayer(Module):
             rl.free()
         super().unload()
         self.conv_w = None
+        self._kv_w_fp16 = None
+        self._dec_kv_buf = None
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
@@ -510,6 +517,55 @@ class PLELayer(Module):
         y = F.conv1d(xt, self.conv_w, groups = ch, dilation = self.conv_dilation)
         return F.silu(y).transpose(1, 2), xt
 
+    def _can_use_kv_fp16(self, params: dict | None = None) -> bool:
+        if params is not None and "capture" in params:
+            return False
+        allowed = ("fp16", "exl3") if _ple_fp16_kv else ("fp16",)
+        if self.kv_proj is not None:
+            p = self.kv_proj
+            return (
+                p.quant_type in allowed
+                and p.inner is not None
+                and p.inner.bias is None
+                and not p.lora_a_tensors
+                and getattr(p.inner, "pinned_weight", None) is None
+            )
+        if self.key_proj is not None and self.value_proj is not None:
+            kp, vp = self.key_proj, self.value_proj
+            return (
+                kp.quant_type in allowed and vp.quant_type in allowed
+                and kp.inner is not None and vp.inner is not None
+                and kp.inner.bias is None and vp.inner.bias is None
+                and not kp.lora_a_tensors and not vp.lora_a_tensors
+                and getattr(kp.inner, "pinned_weight", None) is None
+                and getattr(vp.inner, "pinned_weight", None) is None
+            )
+        return False
+
+    def _get_kv_w_fp16(self, device: torch.device) -> torch.Tensor:
+        """Lazily materialize a single concatenated (ple_embed_dim, H*D + D) fp16 weight on device.
+        Built on first forward (after deferred model loads have flushed) so EXL3 key/value projections
+        run through the fused C++ prefill/decode paths with a single GEMM/GEMV."""
+        if self._kv_w_fp16 is not None and self._kv_w_fp16.device == device:
+            return self._kv_w_fp16
+        H, D = self.hc_mult, self.hidden_size
+        hc = H * D
+        E = self.ple_embed_dim
+        if self.kv_proj is not None:
+            if self.kv_proj.quant_type == "fp16":
+                w = self.kv_proj.inner.staged_weight()
+                if w.shape == (E, hc + D) and w.dtype == torch.half and w.is_contiguous() and w.device == device:
+                    return w
+                self._kv_w_fp16 = w[:E, :hc + D].to(device = device, dtype = torch.half).contiguous()
+                return self._kv_w_fp16
+            w = self.kv_proj.inner.get_weight_tensor()
+            self._kv_w_fp16 = w[:E, :hc + D].to(device = device, dtype = torch.half).contiguous()
+            return self._kv_w_fp16
+        kw = self.key_proj.inner.staged_weight() if self.key_proj.quant_type == "fp16" else self.key_proj.inner.get_weight_tensor()
+        vw = self.value_proj.inner.staged_weight() if self.value_proj.quant_type == "fp16" else self.value_proj.inner.get_weight_tensor()
+        self._kv_w_fp16 = torch.cat((kw[:E, :hc], vw[:E, :D]), dim = 1).to(device = device, dtype = torch.half).contiguous()
+        return self._kv_w_fp16
+
     def forward_streams(
         self,
         streams: torch.Tensor,
@@ -533,10 +589,13 @@ class PLELayer(Module):
             heads = self.ple_embedding.num_heads
             emb = self.head_norm.forward(emb.view(bsz, seq, heads, -1), params, out_dtype = torch.half).flatten(-2)
         if self.key_proj is not None and self.conv_kernel_size \
-                and self.key_proj.quant_type == "fp16" and self.value_proj.quant_type == "fp16" \
+                and self._can_use_kv_fp16(params) \
                 and streams.dtype == torch.float and streams.is_contiguous() \
-                and self.key_proj.inner.bias is None and self.value_proj.inner.bias is None:
+                and self.value_norm is None and self.branch_scales is None:
             emb = emb.contiguous()
+            kv_w = self._get_kv_w_fp16(streams.device)
+            key_w = kv_w.narrow(1, 0, H * D)
+            value_w = kv_w.narrow(1, H * D, D)
             # Row slabs: the ext call keeps six or so full-width fp32/fp16 working tensors of
             # the (rows, hc_mult, hidden) stack. Everything but the dilated conv is per row,
             # and the conv only needs its state columns from the previous slab, so slabs carry
@@ -556,7 +615,7 @@ class PLELayer(Module):
                                           dtype = torch.half, device = streams.device)
                 ext.ple_forward_streams(
                     streams[:, t0:t1], emb[:, t0:t1],
-                    self.key_proj.inner.staged_weight(), self.value_proj.inner.staged_weight(),
+                    key_w, value_w,
                     self.norm_key.weight.data, self.norm_query.weight.data,
                     self.norm_conv.weight.data, self.conv_w,
                     cs,
@@ -571,11 +630,13 @@ class PLELayer(Module):
                     cs = conv_stream[:, :, -self.conv_state_len:].contiguous()
             return None, conv_stream
         if self.kv_proj is not None and not self.conv_kernel_size \
-                and self.kv_proj.quant_type == "fp16" and self.kv_proj.inner.bias is None \
-                and streams.dtype == torch.float and streams.is_contiguous():
+                and self._can_use_kv_fp16(params) \
+                and streams.dtype == torch.float and streams.is_contiguous() \
+                and self.value_norm is None and self.branch_scales is None:
             # Conv-less, one fused projection (DeepSeek-V4.1 Engram): the ext call runs the whole gate and
             # the delta is added into the streams in place, slab by slab as above
             emb = emb.contiguous()
+            kv_w = self._get_kv_w_fp16(streams.device)
             sub = _ple_sub_range if _ple_sub_range > 0 else seq
             slabs = [(0, seq)] if bsz > 1 or seq <= sub else [(t0, min(t0 + sub, seq)) for t0 in range(0, seq, sub)]
             delta = None
@@ -583,7 +644,7 @@ class PLELayer(Module):
                 if delta is None or delta.shape[1] != t1 - t0:
                     delta = torch.empty((bsz, t1 - t0, H, D), dtype = torch.float, device = streams.device)
                 ext.ple_forward_streams_fused(
-                    streams[:, t0:t1], emb[:, t0:t1], self.kv_proj.inner.staged_weight(),
+                    streams[:, t0:t1], emb[:, t0:t1], kv_w,
                     self.norm_key.weight.data, self.norm_query.weight.data,
                     self.norm_key.rms_norm_eps, self.norm_key.constant_bias, self.gate_scale, delta,
                 )
@@ -718,23 +779,18 @@ class PLELayer(Module):
         self._dec_history[0, ctx] = tok
         return self._dec_history, None, None
 
-    def _can_decode_fast(self, x: torch.Tensor) -> bool:
+    def _can_decode_fast(self, x: torch.Tensor, params: dict | None = None) -> bool:
         if not _ple_decode_fast or self.head_norm is not None or self.value_norm is not None \
                 or self.branch_scales is not None or x.dtype != torch.float or not x.is_contiguous() \
-                or self.hidden_size % 4 != 0:
+                or self.hidden_size % 4 != 0 or not self._can_use_kv_fp16(params):
             return False
         if self.key_proj is not None and self.conv_kernel_size:
             return (
-                self.key_proj.quant_type == "fp16" and self.value_proj.quant_type == "fp16"
-                and self.key_proj.inner.bias is None and self.value_proj.inner.bias is None
-                and self.norm_key.weight.dtype == self.norm_query.weight.dtype
+                self.norm_key.weight.dtype == self.norm_query.weight.dtype
                 and self.norm_key.weight.dtype == self.norm_conv.weight.dtype
             )
         if self.kv_proj is not None and not self.conv_kernel_size:
-            return (
-                self.kv_proj.quant_type == "fp16" and self.kv_proj.inner.bias is None
-                and self.norm_key.weight.dtype == self.norm_query.weight.dtype
-            )
+            return self.norm_key.weight.dtype == self.norm_query.weight.dtype
         return False
 
     def prefetch(self, input_ids: torch.Tensor, params: dict):
@@ -823,61 +879,113 @@ class PLELayer(Module):
         params.pop("ple_keep_rows", None)
         save_history = params.get("recurrent_history", False)
 
-        # Single-token decode fast path: avoids redundant _prepare_ids / _state_history allocations,
-        # skips 5 separate conv_state GPU copies, and collapses all post-matmul ops + in-place
-        # conv_state shift + in-place streams update into one CUDA kernel.
-        if bsz == 1 and seq == 1 and not save_history and not self.stateless and self._can_decode_fast(x):
-            raw_tok = int(ids.item())
+        # Fused multi-row decode / MTP verify fast path (bsz <= 8, seq <= 8, save_history = False/True):
+        # runs one concatenated kv GEMM/GEMV + fused reduction + parallelized conv/state/residual update
+        # in place on streams and conv_state.
+        if (
+            1 <= bsz <= 8 and 1 <= seq <= 8
+            and not self.stateless
+            and self._can_decode_fast(x, params)
+            and (not self.conv_kernel_size or self.conv_state_len + seq <= 64)
+        ):
+            uniform_keep = True
             keep_scale = 1.0
-            if self.mm_gate_off and self.mm_token_id is not None and raw_tok >= FIRST_MM_EMBEDDING_INDEX:
-                keep_scale = 0.0
-            if self.off_token_id is not None and raw_tok == self.off_token_id:
-                keep_scale = 0.0
-            history, rsl, slot = self._build_decode_history(raw_tok, params)
-            if history is not None:
+            if bsz == 1 and seq == 1:
+                raw_tok = int(ids.item())
+                if self.mm_gate_off and self.mm_token_id is not None and raw_tok >= FIRST_MM_EMBEDDING_INDEX:
+                    keep_scale = 0.0
+                if self.off_token_id is not None and raw_tok == self.off_token_id:
+                    keep_scale = 0.0
+                history, rsl, slot = self._build_decode_history(raw_tok, params)
+                slots = [slot] if rsl is not None else None
+            else:
+                has_mm_off = self.mm_gate_off and self.mm_token_id is not None and int(ids.max()) >= FIRST_MM_EMBEDDING_INDEX
+                has_tok_off = self.off_token_id is not None and bool((ids == self.off_token_id).any())
+                if has_mm_off or has_tok_off:
+                    keep_mask = torch.ones_like(ids, dtype = torch.bool)
+                    if has_mm_off:
+                        keep_mask &= (ids < FIRST_MM_EMBEDDING_INDEX)
+                    if has_tok_off:
+                        keep_mask &= (ids != self.off_token_id)
+                    if not bool(keep_mask.any()):
+                        keep_scale = 0.0
+                    else:
+                        uniform_keep = False
+                if uniform_keep:
+                    history, rsl, slots = self._state_history(self._prepare_ids(ids), params)
+                else:
+                    history = rsl = slots = None
+
+            if uniform_keep and history is not None:
                 win = self.conv_state_len
-                conv_state_slot = None
+                conv_state_arg = None
                 id_state = None
                 can_in_place_state = True
+                need_scatter = False
                 if rsl is not None:
                     conv_state, id_state = rsl.get_state_tensors()
                     if win:
-                        if conv_state.device == x.device:
-                            conv_state_slot = conv_state[slot]
-                        else:
+                        if conv_state.device != x.device:
                             can_in_place_state = False
+                        elif bsz == 1:
+                            conv_state_arg = conv_state[slots[0]]
+                        elif all(slots[i] == slots[0] + i for i in range(bsz)):
+                            conv_state_arg = conv_state[slots[0] : slots[0] + bsz]
+                        else:
+                            conv_state_arg = torch.stack([conv_state[s] for s in slots])
+                            need_scatter = True
                 if can_in_place_state:
                     emb = self.ple_embedding.forward(history, params)
                     if not emb.is_contiguous():
                         emb = emb.contiguous()
                     H, D = self.hc_mult, self.hidden_size
                     hc = H * D
-                    if self._dec_key_buf is None or self._dec_key_buf.device != x.device:
-                        self._dec_key_buf = torch.empty((1, hc), dtype = torch.half, device = x.device)
-                        self._dec_val_buf = torch.empty((1, D), dtype = torch.half, device = x.device)
-                    if self.kv_proj is not None:
-                        kv_w = self.kv_proj.inner.staged_weight()
-                        key_w = kv_w.narrow(1, 0, hc)
-                        value_w = kv_w.narrow(1, hc, D)
-                        norm_conv_w = None
-                        conv_w = None
-                    else:
-                        key_w = self.key_proj.inner.staged_weight()
-                        value_w = self.value_proj.inner.staged_weight()
+                    R = bsz * seq
+                    if (
+                        self._dec_kv_buf is None
+                        or self._dec_kv_buf.device != x.device
+                        or self._dec_kv_buf.shape[0] < R
+                    ):
+                        self._dec_kv_buf = torch.empty((max(R, 8), hc + D), dtype = torch.half, device = x.device)
+                    kv_buf = self._dec_kv_buf[:R]
+                    key_buf = kv_buf.narrow(1, 0, hc)
+                    val_buf = kv_buf.narrow(1, hc, D)
+                    kv_w = self._get_kv_w_fp16(x.device)
+                    key_w = kv_w.narrow(1, 0, hc)
+                    value_w = kv_w.narrow(1, hc, D)
+                    if self.conv_kernel_size:
                         norm_conv_w = self.norm_conv.weight.data
                         conv_w = self.conv_w
+                        dil_arg = -self.conv_dilation if save_history else self.conv_dilation
+                    else:
+                        norm_conv_w = None
+                        conv_w = None
+                        dil_arg = self.conv_dilation
                     ext.ple_forward_streams_decode(
                         x, emb, key_w, value_w,
                         self.norm_key.weight.data, self.norm_query.weight.data,
-                        norm_conv_w, conv_w, conv_state_slot,
-                        self._dec_key_buf, self._dec_val_buf,
+                        norm_conv_w, conv_w, conv_state_arg,
+                        key_buf, val_buf,
                         self.norm_key.rms_norm_eps, self.norm_key.constant_bias,
-                        self.gate_scale, self.conv_dilation, keep_scale,
+                        self.gate_scale, dil_arg, keep_scale,
                     )
+                    if need_scatter:
+                        for i, s in enumerate(slots):
+                            if save_history:
+                                w = min(conv_state.shape[-1], win + seq)
+                                conv_state[s, :, -w:].copy_(conv_state_arg[i, :, -w:])
+                            else:
+                                conv_state[s, :, :win].copy_(conv_state_arg[i, :, :win])
                     if id_state is not None:
                         ctx = self.ple_embedding.context_len
-                        id_state[slot, :ctx].copy_(history[0, -ctx:])
-                        self._last_rsl_slots = (rsl, [slot])
+                        if save_history:
+                            wi = min(id_state.shape[-1], history.shape[-1])
+                            for i, s in enumerate(slots):
+                                id_state[s, -wi:].copy_(history[i, -wi:])
+                        else:
+                            for i, s in enumerate(slots):
+                                id_state[s, :ctx].copy_(history[i, -ctx:])
+                        self._last_rsl_slots = (rsl, slots)
                     if self.tp_owner is not None:
                         self.tp_collect(params["backend"], x)
                     return x

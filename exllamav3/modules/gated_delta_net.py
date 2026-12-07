@@ -29,8 +29,11 @@ _proj_dtype = torch.float if os.environ.get("EXL3_GDN_PROJ_FP32", "0") != "0" el
 _gate_dtype = torch.float if os.environ.get("EXL3_GDN_GATE_FP32", "1") != "0" else torch.half
 # Prefill conv reads the projection output in place (token-major) instead of a transposed bf16 copy
 _conv_token_major = os.environ.get("EXL3_GDN_CONV_TOKEN_MAJOR", "1") != "0"
+# Fuse prefill K=4 token-major conv1d + Q/K/V split + Q/K L2-norm (skips 3 .contiguous() + 2 l2norm_fwd)
+_conv_fuse_l2norm = os.environ.get("EXL3_GDN_FUSE_CONV_L2NORM", "1") != "0"
 from ..model.model_tp_shared import TPTensorWrapper
 from .gated_delta_net_fn import causal_conv1d_update, gated_delta_rule_fn
+from .gated_delta_net_fn.conv1d import causal_conv1d_update_split_l2norm
 from ..cache.recurrent import (
     mp_cache_recurrent_stash,
     mp_cache_recurrent_unstash,
@@ -1448,41 +1451,94 @@ class GatedDeltaNet(Module):
                 self.beta_scale
             )
 
-        # Convolution
-        mixed_qkv = causal_conv1d_update(
-            mixed_qkv = mixed_qkv,
-            conv_state = conv_state,
-            recurrent_slots = recurrent_slots,
-            conv1d_weight = self.conv1d_weight_flat,
-            conv1d_bias = self.conv1d_bias,
-            history = save_history,
-            params = params,
-            token_major = conv_token_major,
-            incremental = bool(spec_step),
-        )
-        if save_history:
-            mixed_qkv = staged_conv.copy_(mixed_qkv)
+        # Fused prefill path: token-major K=4 conv1d + SiLU + Q/K/V split + Q/K L2-norm directly into
+        # contiguous (B, T, H, D) tensors, eliminating 3 .contiguous() copies and 2 l2norm_fwd launches
+        if (
+            _conv_fuse_l2norm
+            and conv_token_major
+            and not save_history
+            and not spec_step
+            and seqlen >= self.num_v_heads
+            and seqlen >= 4
+            and mixed_qkv.is_cuda
+            and mixed_qkv.is_contiguous()
+            and self.conv1d_weight_flat.shape[-1] == 4
+            and self.k_head_dim == self.v_head_dim
+            and self.k_dim == self.num_k_heads * self.k_head_dim
+            and self.v_dim == self.num_v_heads * self.v_head_dim
+            and mixed_qkv.shape[-1] == 2 * self.k_dim + self.v_dim
+            and (conv_state is None or (conv_state.is_contiguous() and conv_state.device == mixed_qkv.device))
+        ):
+            qkv_split = causal_conv1d_update_split_l2norm(
+                mixed_qkv = mixed_qkv,
+                conv_state = conv_state,
+                recurrent_slots = recurrent_slots,
+                conv1d_weight = self.conv1d_weight_flat,
+                conv1d_bias = self.conv1d_bias,
+                num_k_heads = self.num_k_heads,
+                num_v_heads = self.num_v_heads,
+                head_dim = self.k_head_dim,
+                history = False,
+                out_dtype = torch.bfloat16,
+            )
+            del mixed_qkv
+            core_attn_out = gated_delta_rule_fn(
+                mixed_qkv = None,
+                beta = beta,
+                g = g,
+                recurrent_state = recurrent_state,
+                recurrent_slots = slots_scan,
+                slots_in = slots_scan_in,
+                history = scan_history,
+                save_state = save_state,
+                num_k_heads = self.num_k_heads,
+                num_v_heads = self.num_v_heads,
+                k_dim = self.k_dim,
+                v_dim = self.v_dim,
+                k_head_dim = self.k_head_dim,
+                v_head_dim = self.v_head_dim,
+                params = params,
+                channelwise_g = self.kda,
+                qkv_split = qkv_split,
+                use_qk_l2norm = False,
+            )
+            del qkv_split, beta, g
+        else:
+            # Convolution
+            mixed_qkv = causal_conv1d_update(
+                mixed_qkv = mixed_qkv,
+                conv_state = conv_state,
+                recurrent_slots = recurrent_slots,
+                conv1d_weight = self.conv1d_weight_flat,
+                conv1d_bias = self.conv1d_bias,
+                history = save_history,
+                params = params,
+                token_major = conv_token_major,
+                incremental = bool(spec_step),
+            )
+            if save_history:
+                mixed_qkv = staged_conv.copy_(mixed_qkv)
 
-        # Delta rule
-        core_attn_out = gated_delta_rule_fn(
-            mixed_qkv = mixed_qkv,
-            beta = beta,
-            g = g,
-            recurrent_state = recurrent_state,
-            recurrent_slots = slots_scan,
-            slots_in = slots_scan_in,
-            history = scan_history,
-            save_state = save_state,
-            num_k_heads = self.num_k_heads,
-            num_v_heads = self.num_v_heads,
-            k_dim = self.k_dim,
-            v_dim = self.v_dim,
-            k_head_dim = self.k_head_dim,
-            v_head_dim = self.v_head_dim,
-            params = params,
-            channelwise_g = self.kda,
-        )
-        del mixed_qkv, beta, g
+            # Delta rule
+            core_attn_out = gated_delta_rule_fn(
+                mixed_qkv = mixed_qkv,
+                beta = beta,
+                g = g,
+                recurrent_state = recurrent_state,
+                recurrent_slots = slots_scan,
+                slots_in = slots_scan_in,
+                history = scan_history,
+                save_state = save_state,
+                num_k_heads = self.num_k_heads,
+                num_v_heads = self.num_v_heads,
+                k_dim = self.k_dim,
+                v_dim = self.v_dim,
+                k_head_dim = self.k_head_dim,
+                v_head_dim = self.v_head_dim,
+                params = params,
+                channelwise_g = self.kda,
+            )
+            del mixed_qkv, beta, g
 
         # Norm
         core_attn_out = self.norm.forward(core_attn_out, params, gate = z)

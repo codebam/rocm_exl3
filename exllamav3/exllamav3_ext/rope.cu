@@ -284,6 +284,271 @@ void rope_kernel
     }
 }
 
+#if defined(USE_ROCM)
+// 1-head-per-block fast path for rotate_dims == 1, head_dim <= 256, even rotate_offset.
+// Block size is warps * 32 (<= 128 threads, 1..4 wave32s), grid is (seq_len, bsz, num_heads_q + num_heads_k).
+// Pass-through dims stay in VGPRs (zero LDS bounce); sincos_accurate runs once per rotated pair per head.
+// When rotate_offset == 0 && partial_head_dim <= 64 (e.g. Qwen4 partial RoPE), NEOX partner exchange
+// runs inside warp 0 via wave32 shuffles (zero rotation LDS, zero rotation barrier).
+// Parameter list matches rope_kernel verbatim so Graph::record_param indices (4, 13, 14, 15, 25) are identical.
+template <int rope_mode, bool norm_bf16>
+__global__ __launch_bounds__(128)
+void rope_1h_kernel
+(
+    const half* __restrict__ q,
+    half* __restrict__ out_q,
+    const half* __restrict__ k,
+    half* __restrict__ out_k,
+    const float* __restrict__ inv_freq,
+    const int bsz,
+    const int seq_len,
+    const int num_heads_q,
+    const int num_heads_k,
+    const int head_dim,
+    const int q_head_stride,
+    const int k_head_stride,
+    const int partial_head_dim,
+    const int position,
+    const uint32_t* __restrict__ positions,
+    const uint32_t* __restrict__ position_ids,
+    float attn_factor,
+    const void* __restrict__ q_norm,
+    const void* __restrict__ k_norm,
+    const float norm_eps,
+    const float norm_constant_bias,
+    const bool inv_freq_table,
+    const int inv_freq_stride,
+    const float llama_4_scaling_beta,
+    const int llama_4_scaling_original,
+    int position_ids_stride,
+    int rotate_dims,
+    int rotate_offset
+)
+{
+    const int token_pos = blockIdx.x;
+    const int batch = blockIdx.y;
+    const int head_idx = blockIdx.z;
+    const int t = threadIdx.x;
+    const int half_hd = head_dim >> 1;
+    const bool in_head = (t < half_hd);
+    const bool is_q = (head_idx < num_heads_q);
+
+    const half* g_head_in_ptr;
+    half* g_head_out_ptr;
+    const void* norm_weight;
+    if (is_q)
+    {
+        int64_t off = ((int64_t)(batch * seq_len + token_pos) * num_heads_q + head_idx) * q_head_stride;
+        g_head_in_ptr = q + off;
+        g_head_out_ptr = out_q + off;
+        norm_weight = q_norm;
+    }
+    else
+    {
+        int64_t off = ((int64_t)(batch * seq_len + token_pos) * num_heads_k + (head_idx - num_heads_q)) * k_head_stride;
+        g_head_in_ptr = k + off;
+        g_head_out_ptr = out_k + off;
+        norm_weight = k_norm;
+    }
+
+    // Load head into VGPRs (2 halves per thread)
+    half2 v = in_head ? ((const half2*) g_head_in_ptr)[t] : half2{};
+
+    // Optional RMSNorm across the head (1 barrier for warps > 1, 0 barriers for warps == 1)
+    if (q_norm)
+    {
+        float v1 = __low2float(v);
+        float v2 = __high2float(v);
+        float sum = v1 * v1 + v2 * v2;
+        sum = warp_reduce_sum_f(sum);
+
+        const int warps = blockDim.x >> 5;
+        if (warps > 1)
+        {
+            __shared__ float sums[4];
+            const int lane_id = t & 31;
+            const int warp_id = t >> 5;
+            if (lane_id == 0) sums[warp_id] = sum;
+            __syncthreads();
+            sum = sums[0];
+            for (int i = 1; i < warps; ++i) sum += sums[i];
+        }
+        else
+        {
+            sum = __shfl_sync(0xffffffffu, sum, 0);
+        }
+
+        float rmf = rsqrtf(sum / (float) head_dim + norm_eps);
+        v1 *= rmf;
+        v2 *= rmf;
+
+        if (in_head)
+        {
+            if constexpr (norm_bf16)
+            {
+                bfloat162 w_bf = ((const bfloat162*) norm_weight)[t];
+                float2 w = __bfloat1622float2(w_bf);
+                w.x += norm_constant_bias;
+                w.y += norm_constant_bias;
+                v1 *= w.x;
+                v2 *= w.y;
+                v = __floats2half2_rn(v1, v2);
+            }
+            else
+            {
+                half2 norm_constant_bias_h2 = __float2half2_rn(norm_constant_bias);
+                half2 w = __hadd2(((const half2*) norm_weight)[t], norm_constant_bias_h2);
+                v = __floats2half2_rn(v1, v2);
+                v = __hmul2(w, v);
+            }
+        }
+    }
+
+    // Position (block-uniform; rotate_dims == 1 so rdim == 0)
+    int pos = token_pos + position;
+    if (positions)
+        pos = token_pos + positions[batch];
+    else if (position_ids)
+        pos = position_ids[(batch * seq_len + token_pos) * position_ids_stride];
+
+    // Optional Llama 4 scaling (queries only)
+    float l4_scaling = 1.0f;
+    if (is_q && llama_4_scaling_beta > 0.0f)
+        l4_scaling = 1.0f + llama_4_scaling_beta * __logf(1.0f + (float)(pos / llama_4_scaling_original));
+
+    auto get_sincos = [&] (int pair, float& sin_v, float& cos_v)
+    {
+        if (!inv_freq_table)
+        {
+            float fr = inv_freq[pair];
+            float pf = __int2float_rn(pos);
+            sincos_accurate(fr * pf, &sin_v, &cos_v);
+        }
+        else
+        {
+            float fr = inv_freq[(int64_t) batch * inv_freq_stride + (int64_t) pos * (partial_head_dim >> 1) + pair];
+            sincos_accurate(fr, &sin_v, &cos_v);
+        }
+        sin_v *= attn_factor;
+        cos_v *= attn_factor;
+    };
+
+    const int rot_pair_beg = rotate_offset >> 1;
+    const int rot_pairs = partial_head_dim >> 1;
+
+    if constexpr (rope_mode == ROPESTYLE_GPTJ)
+    {
+        // GPT-J rotates adjacent (2*i, 2*i+1) elements already in this thread's half2 v: zero LDS/barriers
+        if (t >= rot_pair_beg && t < rot_pair_beg + rot_pairs)
+        {
+            float sin_v, cos_v;
+            get_sincos(t - rot_pair_beg, sin_v, cos_v);
+            float v1 = __low2float(v);
+            float v2 = __high2float(v);
+            float r1 = v1 * cos_v - v2 * sin_v;
+            float r2 = v2 * cos_v + v1 * sin_v;
+            v = __floats2half2_rn(r1, r2);
+        }
+        if (in_head)
+        {
+            if (l4_scaling != 1.0f)
+                v = __floats2half2_rn(__low2float(v) * l4_scaling, __high2float(v) * l4_scaling);
+            ((half2*) g_head_out_ptr)[t] = v;
+        }
+    }
+    else if constexpr (rope_mode == ROPESTYLE_NEOX)
+    {
+        if (rotate_offset == 0 && partial_head_dim <= 64)
+        {
+            // Entire rotated slice [0 .. partial_head_dim) resides in warp 0 (lanes 0..31).
+            // Exchange partners via wave32 shuffles: zero LDS, zero rotation barrier.
+            if (t < 32)
+            {
+                half2_uint32 vu(v);
+                int src1 = (t < rot_pairs) ? (t >> 1) : 0;
+                int src2 = (t < rot_pairs) ? ((t + rot_pairs) >> 1) : 0;
+                uint32_t p1 = __shfl_sync(0xffffffffu, vu.as_uint32, src1);
+                uint32_t p2 = __shfl_sync(0xffffffffu, vu.as_uint32, src2);
+
+                if (t < rot_pairs)
+                {
+                    half2 h1 = half2_uint32(p1).as_half2;
+                    half2 h2 = half2_uint32(p2).as_half2;
+                    float v1 = (t & 1) ? __high2float(h1) : __low2float(h1);
+                    float v2 = ((t + rot_pairs) & 1) ? __high2float(h2) : __low2float(h2);
+
+                    float sin_v, cos_v;
+                    get_sincos(t, sin_v, cos_v);
+                    float r1 = v1 * cos_v - v2 * sin_v;
+                    float r2 = v2 * cos_v + v1 * sin_v;
+                    half o1 = __float2half_rn(r1);
+                    half o2 = __float2half_rn(r2);
+                    if (l4_scaling != 1.0f)
+                    {
+                        o1 = __float2half_rn(__half2float(o1) * l4_scaling);
+                        o2 = __float2half_rn(__half2float(o2) * l4_scaling);
+                    }
+                    g_head_out_ptr[t] = o1;
+                    g_head_out_ptr[t + rot_pairs] = o2;
+                }
+                else if (in_head)
+                {
+                    // Pass-through tail inside warp 0: indices [2*rot_pairs .. min(63, head_dim-1)]
+                    if (l4_scaling != 1.0f)
+                        v = __floats2half2_rn(__low2float(v) * l4_scaling, __high2float(v) * l4_scaling);
+                    ((half2*) g_head_out_ptr)[t] = v;
+                }
+            }
+            else if (in_head)
+            {
+                // Pass-through dims in warps 1..3: never touch LDS, store straight from VGPRs
+                if (l4_scaling != 1.0f)
+                    v = __floats2half2_rn(__low2float(v) * l4_scaling, __high2float(v) * l4_scaling);
+                ((half2*) g_head_out_ptr)[t] = v;
+            }
+        }
+        else
+        {
+            // General NEOX (partial_head_dim > 64 or rotate_offset > 0):
+            // Stage only the rotated slice in LDS (1 barrier), keep pass-through dims in VGPRs.
+            __shared__ alignas(4) half sh_rot[256];
+            const bool in_rot = (t >= rot_pair_beg && t < rot_pair_beg + rot_pairs);
+            if (in_rot)
+                ((half2*) sh_rot)[t - rot_pair_beg] = v;
+            __syncthreads();
+
+            // Write pass-through dims directly from VGPRs (coalesced half2 stores)
+            if (in_head && !in_rot)
+            {
+                if (l4_scaling != 1.0f)
+                    v = __floats2half2_rn(__low2float(v) * l4_scaling, __high2float(v) * l4_scaling);
+                ((half2*) g_head_out_ptr)[t] = v;
+            }
+
+            // Rotate and write rotated slice directly (coalesced half stores; no second barrier)
+            if (t < rot_pairs)
+            {
+                float v1 = __half2float(sh_rot[t]);
+                float v2 = __half2float(sh_rot[t + rot_pairs]);
+                float sin_v, cos_v;
+                get_sincos(t, sin_v, cos_v);
+                float r1 = v1 * cos_v - v2 * sin_v;
+                float r2 = v2 * cos_v + v1 * sin_v;
+                half o1 = __float2half_rn(r1);
+                half o2 = __float2half_rn(r2);
+                if (l4_scaling != 1.0f)
+                {
+                    o1 = __float2half_rn(__half2float(o1) * l4_scaling);
+                    o2 = __float2half_rn(__half2float(o2) * l4_scaling);
+                }
+                g_head_out_ptr[rotate_offset + t] = o1;
+                g_head_out_ptr[rotate_offset + t + rot_pairs] = o2;
+            }
+        }
+    }
+}
+#endif
+
 /*
 
 Apply position embeddings, works in-place
@@ -463,13 +728,41 @@ void rope_gr
 
     int warps = CEIL_DIVIDE(head_dim / 2, 32);
     int thr = warps * 32;
-    int parallel_heads = MIN((MAX_NUM_THREADS / thr), num_heads_q + num_heads_k);
-    // Enough z-blocks that each covers one head-group iteration; scale down when the
-    // token-level grid already fills the device
-    int head_groups = CEIL_DIVIDE(num_heads_q + num_heads_k, parallel_heads);
-    if (seq_len * bsz >= 32) head_groups = 1;
-    dim3 blocks(seq_len, bsz, head_groups);
-    dim3 threads(thr, parallel_heads);
+    dim3 blocks;
+    dim3 threads;
+
+#if defined(USE_ROCM)
+    // For large grids (prefill, seq_len * bsz >= 32), 1-head-per-block avoids 1024-thread
+    // occupancy cliffs and zero-LDS warp-0 NEOX saves ~25%. For tiny decode grids (<32 tokens),
+    // multi-head blocks share norm weight fetches and sin/cos latency better.
+    const bool use_1h = (seq_len * bsz >= 32 && head_dim <= 256 && rotate_dims == 1 &&
+                         (rotate_offset & 1) == 0 && (num_heads_q + num_heads_k) <= 65535);
+    if (use_1h)
+    {
+        if (norm_fp16)
+        {
+            if      (rope_mode == ROPESTYLE_GPTJ) kernel_ptr = (void*) rope_1h_kernel<ROPESTYLE_GPTJ, false>;
+            else if (rope_mode == ROPESTYLE_NEOX) kernel_ptr = (void*) rope_1h_kernel<ROPESTYLE_NEOX, false>;
+        }
+        else if (norm_bf16)
+        {
+            if      (rope_mode == ROPESTYLE_GPTJ) kernel_ptr = (void*) rope_1h_kernel<ROPESTYLE_GPTJ, true>;
+            else if (rope_mode == ROPESTYLE_NEOX) kernel_ptr = (void*) rope_1h_kernel<ROPESTYLE_NEOX, true>;
+        }
+        blocks = dim3(seq_len, bsz, num_heads_q + num_heads_k);
+        threads = dim3(thr);
+    }
+    else
+#endif
+    {
+        int parallel_heads = MIN((MAX_NUM_THREADS / thr), num_heads_q + num_heads_k);
+        // Enough z-blocks that each covers one head-group iteration; scale down when the
+        // token-level grid already fills the device
+        int head_groups = CEIL_DIVIDE(num_heads_q + num_heads_k, parallel_heads);
+        if (seq_len * bsz >= 32) head_groups = 1;
+        blocks = dim3(seq_len, bsz, head_groups);
+        threads = dim3(thr, parallel_heads);
+    }
 
     void* kernel_args[] = { ARGPTRS };
     cuda_check(cudaLaunchKernel(kernel_ptr, blocks, threads, kernel_args, 0, stream));

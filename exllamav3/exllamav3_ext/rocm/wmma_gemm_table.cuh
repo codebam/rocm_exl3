@@ -589,11 +589,32 @@ static const Exl3WmmaEntry exl3_wmma_entries_gfx1151[532] =
     { 65536, 2048, 2048, 5, 1 },
 };
 
-// gfx1100: 14 shapes, library only (untuned here). M, N, K, config, route (1 = fp32 out, 2 = fp16 out)
-static const Exl3WmmaEntry exl3_wmma_entries_gfx1100[14] =
+// gfx1100: 34 shapes, library + Qwen4/small-M prefill entries. M, N, K, config, route (1 = fp32 out, 2 = fp16 out)
+// All configs verified arch_mask & 2; unaligned cfg=1 (block_n=96) for K=2048 replaced with pow2-aligned cfg=11 (128x128x32).
+static const Exl3WmmaEntry exl3_wmma_entries_gfx1100[34] =
 {
+    { 64, 512, 2048, 17, 1 },
+    { 64, 2048, 512, 17, 1 },
+    { 64, 2048, 2048, 17, 1 },
+    { 64, 2048, 4096, 17, 1 },
+    { 64, 16384, 2048, 2, 1 },
+    { 256, 512, 2048, 17, 1 },
+    { 256, 2048, 512, 2, 1 },
+    { 256, 2048, 2048, 2, 1 },
+    { 256, 2048, 4096, 2, 1 },
+    { 256, 16384, 2048, 11, 1 },
+    { 512, 512, 2048, 2, 1 },
+    { 512, 2048, 512, 2, 1 },
+    { 512, 2048, 2048, 2, 1 },
+    { 512, 2048, 4096, 2, 1 },
+    { 512, 16384, 2048, 11, 1 },
+    { 1024, 512, 2048, 2, 1 },
     { 1024, 1024, 1024, 2, 1 },
-    { 2048, 2048, 2048, 1, 1 },
+    { 1024, 2048, 512, 11, 1 },
+    { 1024, 2048, 2048, 11, 1 },
+    { 1024, 2048, 4096, 11, 1 },
+    { 1024, 16384, 2048, 14, 1 },
+    { 2048, 2048, 2048, 11, 1 },
     { 2048, 5120, 5120, 3, 1 },
     { 4096, 2048, 64, 12, 1 },
     { 4096, 4096, 1024, 11, 1 },
@@ -608,9 +629,9 @@ static const Exl3WmmaEntry exl3_wmma_entries_gfx1100[14] =
     { 65536, 2048, 2048, 15, 1 },
 };
 
-// arch bit, entries, count, min m (untuned tables stay near the library's M >= 1024 domain)
+// arch bit, entries, count, min m
 static const Exl3WmmaTable exl3_wmma_tables[] =
 {
     { 1, exl3_wmma_entries_gfx1151, 532, 0 },  // gfx1151
-    { 2, exl3_wmma_entries_gfx1100, 14, 512 },  // gfx1100
+    { 2, exl3_wmma_entries_gfx1100, 34, 16 },  // gfx1100
 };
